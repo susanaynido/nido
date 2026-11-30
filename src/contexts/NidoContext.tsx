@@ -1,0 +1,1836 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  onAuthStateChanged,
+  signOut as firebaseSignOut,
+  type User,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  OperationType,
+  requestFcmTokenIfAvailable,
+} from '@/src/lib/firebase';
+import {
+  compute24hSummary,
+  getDayOfLife,
+  getMadridDateKey,
+  getMadridHour,
+  type Summary24h,
+} from '@/src/lib/clinical';
+import {
+  DEFAULT_NOTIFICATION_PREFS,
+  type ActiveFeedingTimer,
+  type ActiveSleepTimer,
+  type BreastSide,
+  type CareEvent,
+  type CareEventType,
+  type DeliveryType,
+  type FamilyAlert,
+  type FamilyDoc,
+  type FamilyMember,
+  type FeedingType,
+  type MamaCheckin,
+  type MilkStashItem,
+  type NightModePref,
+  type NotificationPrefs,
+  type ParentRole,
+  type PoopColorId,
+  type ScheduleItem,
+  type UserProfile,
+} from '@/src/types/nido';
+
+export interface UndoToastState {
+  id: string;
+  eventId: string;
+  label: string;
+  expiresAt: number;
+}
+
+export interface InAppReminder {
+  id: string;
+  title: string;
+  body: string;
+  kind: 'toma' | 'panal' | 'medicacion' | 'mama' | 'cita';
+}
+
+interface CreateFamilyInput {
+  babyName: string;
+  birthDateTime: string;
+  birthWeightGrams: number;
+  gestationalWeeks: number;
+  feedingType: FeedingType;
+  deliveryType: DeliveryType;
+  hadEpisiotomyOrTear: boolean;
+  myRole: ParentRole;
+  myName: string;
+}
+
+interface NidoContextValue {
+  authReady: boolean;
+  user: User | null;
+  profile: UserProfile | null;
+  family: FamilyDoc | null;
+  familyLoading: boolean;
+  members: FamilyMember[];
+  events: CareEvent[];
+  mamaCheckins: MamaCheckin[];
+  milkStash: MilkStashItem[];
+  schedules: ScheduleItem[];
+  alerts: FamilyAlert[];
+  summary24h: Summary24h | null;
+  dayOfLife: number;
+  isDark: boolean;
+  nowMs: number;
+  toast: UndoToastState | null;
+  dismissToast: () => void;
+  editingEvent: CareEvent | null;
+  setEditingEvent: (ev: CareEvent | null) => void;
+  activeReminders: InAppReminder[];
+  dismissReminder: (id: string) => void;
+
+  // Auth & Family setup
+  signOut: () => Promise<void>;
+  refreshUser: () => Promise<void>;
+  createFamily: (input: CreateFamilyInput) => Promise<void>;
+  joinFamily: (inviteCode: string, role: ParentRole, displayName: string) => Promise<void>;
+  updateFamilyConfig: (patch: Partial<FamilyDoc>) => Promise<void>;
+  updateNightMode: (mode: NightModePref) => Promise<void>;
+  updateNotificationPrefs: (prefs: NotificationPrefs) => Promise<void>;
+  enablePushNotifications: () => Promise<{ granted: boolean; reason?: string }>;
+
+  // Care Events & Timers
+  logQuickEvent: (
+    type: CareEventType,
+    details: Record<string, unknown>,
+    options?: {
+      timestampMs?: number;
+      endTimestampMs?: number;
+      notes?: string;
+      toastLabel?: string;
+      lastBreastUsed?: BreastSide;
+      lastPoopColor?: PoopColorId;
+    }
+  ) => Promise<string | null>;
+  updateCareEvent: (eventId: string, patch: Partial<CareEvent>) => Promise<void>;
+  deleteCareEvent: (eventId: string) => Promise<void>;
+  undoToastEvent: () => Promise<void>;
+
+  startFeedingTimer: (side: BreastSide) => Promise<void>;
+  switchFeedingTimerSide: () => Promise<void>;
+  stopFeedingTimer: () => Promise<void>;
+  cancelFeedingTimer: () => Promise<void>;
+
+  startSleepTimer: () => Promise<void>;
+  stopSleepTimer: () => Promise<void>;
+  cancelSleepTimer: () => Promise<void>;
+
+  // Mother, Milk, Schedules, Alerts
+  saveMamaCheckin: (
+    payload: Omit<MamaCheckin, 'id' | 'authorUid' | 'authorRole' | 'createdAt' | 'updatedAt'>
+  ) => Promise<void>;
+  addMilkStash: (
+    item: Omit<MilkStashItem, 'id' | 'authorUid' | 'authorRole' | 'createdAt' | 'updatedAt'>
+  ) => Promise<void>;
+  updateMilkStashStatus: (id: string, status: MilkStashItem['status']) => Promise<void>;
+  addSchedule: (
+    item: Omit<ScheduleItem, 'id' | 'authorUid' | 'createdAt' | 'updatedAt'>
+  ) => Promise<void>;
+  toggleScheduleTakenToday: (item: ScheduleItem) => Promise<void>;
+  toggleScheduleCompleted: (item: ScheduleItem) => Promise<void>;
+  deleteSchedule: (id: string) => Promise<void>;
+  createFamilyAlert: (
+    severity: 'amber' | 'red',
+    target: 'bebe' | 'mama',
+    title: string,
+    message: string
+  ) => Promise<void>;
+  resolveAlert: (id: string) => Promise<void>;
+
+  // Backup & Test Mode Reset
+  exportBackupJson: () => void;
+  exportEventsCsv: () => void;
+  importBackupJson: (rawJson: string) => Promise<{ importedCount: number }>;
+  clearAllTestData: () => Promise<{ deletedCount: number; partnerCheckinsRemaining: number }>;
+}
+
+const NidoContext = createContext<NidoContextValue | null>(null);
+
+function makeId(prefix = ''): string {
+  const rnd = Math.random().toString(36).slice(2, 10);
+  return `${prefix}${Date.now().toString(36)}_${rnd}`;
+}
+
+function makeInviteCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = 'NIDO';
+  for (let i = 0; i < 4; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return code;
+}
+
+export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [family, setFamily] = useState<FamilyDoc | null>(null);
+  const [familyLoading, setFamilyLoading] = useState(true);
+  const [members, setMembers] = useState<FamilyMember[]>([]);
+  const [events, setEvents] = useState<CareEvent[]>([]);
+  const [publicCheckins, setPublicCheckins] = useState<MamaCheckin[]>([]);
+  const [myCheckins, setMyCheckins] = useState<MamaCheckin[]>([]);
+  const [milkStash, setMilkStash] = useState<MilkStashItem[]>([]);
+  const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
+  const [alerts, setAlerts] = useState<FamilyAlert[]>([]);
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [toast, setToast] = useState<UndoToastState | null>(null);
+  const [editingEvent, setEditingEvent] = useState<CareEvent | null>(null);
+  const [dismissedReminderIds, setDismissedReminderIds] = useState<string[]>([]);
+  const lastNotifiedRef = useRef<Record<string, number>>({});
+
+  // Live 1-second clock for running timers & status text
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Auto-expire undo toast after 5s
+  useEffect(() => {
+    if (!toast) return;
+    const delay = Math.max(0, toast.expiresAt - Date.now());
+    const timer = window.setTimeout(() => setToast(null), delay);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  // Night mode management (automatic 21:00–07:30 Europe/Madrid)
+  const isDark = useMemo(() => {
+    const pref = family?.nightMode ?? 'auto';
+    if (pref === 'oscuro') return true;
+    if (pref === 'claro') return false;
+    const hour = getMadridHour(nowMs);
+    return hour >= 21 || hour < 7;
+  }, [family?.nightMode, nowMs]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (isDark) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', isDark ? '#111512' : '#5B7B65');
+    }
+  }, [isDark]);
+
+  // Auth listener
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      setUser(firebaseUser);
+      setAuthReady(true);
+      if (!firebaseUser) {
+        setProfile(null);
+        setFamily(null);
+        setMembers([]);
+        setEvents([]);
+        setPublicCheckins([]);
+        setMyCheckins([]);
+        setMilkStash([]);
+        setSchedules([]);
+        setAlerts([]);
+        setFamilyLoading(false);
+      }
+    });
+    return unsub;
+  }, []);
+
+  // User profile listener
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified) {
+      return;
+    }
+    setFamilyLoading(true);
+    const userRef = doc(db, 'users', user.uid);
+    const unsub = onSnapshot(
+      userRef,
+      (snap) => {
+        if (snap.exists()) {
+          setProfile(snap.data() as UserProfile);
+        } else {
+          setProfile(null);
+          setFamilyLoading(false);
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.GET, `users/${user.uid}`)
+    );
+    return unsub;
+  }, [authReady, user]);
+
+  // Fallback: if user profile has no familyId yet, check if they are already in a family via memberUids query
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified) return;
+    if (profile?.familyId) return;
+
+    const q = query(collection(db, 'families'), where('memberUids', 'array-contains', user.uid));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        if (!snap.empty) {
+          const docSnap = snap.docs[0];
+          setFamily({ id: docSnap.id, ...(docSnap.data() as Omit<FamilyDoc, 'id'>) });
+        } else {
+          setFamily(null);
+        }
+        setFamilyLoading(false);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'families')
+    );
+    return unsub;
+  }, [authReady, user, profile?.familyId]);
+
+  const activeFamilyId = profile?.familyId || family?.id || null;
+
+  // Family & subcollections real-time listeners
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified || !activeFamilyId) {
+      return;
+    }
+
+    const famRef = doc(db, 'families', activeFamilyId);
+    const unsubFam = onSnapshot(
+      famRef,
+      (snap) => {
+        if (snap.exists()) {
+          setFamily({ id: snap.id, ...(snap.data() as Omit<FamilyDoc, 'id'>) });
+        } else {
+          setFamily(null);
+        }
+        setFamilyLoading(false);
+      },
+      (err) => handleFirestoreError(err, OperationType.GET, `families/${activeFamilyId}`)
+    );
+
+    const unsubMembers = onSnapshot(
+      collection(db, 'families', activeFamilyId, 'members'),
+      (snap) => {
+        setMembers(snap.docs.map((d) => d.data() as FamilyMember));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/members`)
+    );
+
+    const unsubEvents = onSnapshot(
+      collection(db, 'families', activeFamilyId, 'events'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CareEvent, 'id'>) }));
+        list.sort((a, b) => b.timestampMs - a.timestampMs);
+        setEvents(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/events`)
+    );
+
+    const checkinsCol = collection(db, 'families', activeFamilyId, 'mamaCheckins');
+    const unsubPublicCheckins = onSnapshot(
+      query(checkinsCol, where('isPrivate', '==', false)),
+      (snap) => {
+        setPublicCheckins(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MamaCheckin, 'id'>) }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/mamaCheckins`)
+    );
+
+    const unsubMyCheckins = onSnapshot(
+      query(checkinsCol, where('authorUid', '==', user.uid)),
+      (snap) => {
+        setMyCheckins(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MamaCheckin, 'id'>) }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/mamaCheckins`)
+    );
+
+    const unsubMilk = onSnapshot(
+      collection(db, 'families', activeFamilyId, 'milkStash'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MilkStashItem, 'id'>) }));
+        list.sort((a, b) => b.pumpedAtMs - a.pumpedAtMs);
+        setMilkStash(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/milkStash`)
+    );
+
+    const unsubSchedules = onSnapshot(
+      collection(db, 'families', activeFamilyId, 'schedules'),
+      (snap) => {
+        setSchedules(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ScheduleItem, 'id'>) }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/schedules`)
+    );
+
+    const unsubAlerts = onSnapshot(
+      collection(db, 'families', activeFamilyId, 'alerts'),
+      (snap) => {
+        setAlerts(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyAlert, 'id'>) }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/alerts`)
+    );
+
+    return () => {
+      unsubFam();
+      unsubMembers();
+      unsubEvents();
+      unsubPublicCheckins();
+      unsubMyCheckins();
+      unsubMilk();
+      unsubSchedules();
+      unsubAlerts();
+    };
+  }, [authReady, user, activeFamilyId]);
+
+  const mamaCheckins = useMemo(() => {
+    const map = new Map<string, MamaCheckin>();
+    for (const c of publicCheckins) map.set(c.id, c);
+    for (const c of myCheckins) map.set(c.id, c);
+    return Array.from(map.values()).sort((a, b) => b.timestampMs - a.timestampMs);
+  }, [publicCheckins, myCheckins]);
+
+  const dayOfLife = useMemo(() => {
+    if (!family) return 1;
+    return getDayOfLife(family.birthDateTime, nowMs);
+  }, [family, nowMs]);
+
+  const summary24h = useMemo(() => {
+    if (!family) return null;
+    return compute24hSummary(events, family, nowMs);
+  }, [events, family, nowMs]);
+
+  const myRole: ParentRole = useMemo(() => {
+    if (profile?.role) return profile.role;
+    const m = members.find((x) => x.uid === user?.uid);
+    return m?.role ?? 'mama';
+  }, [profile?.role, members, user?.uid]);
+
+  // Reminder engine (local Web Notification + In-app banner fallback)
+  const activeReminders = useMemo<InAppReminder[]>(() => {
+    if (!family || !summary24h) return [];
+    const prefs = profile?.notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS;
+    const list: InAppReminder[] = [];
+    const hour = getMadridHour(nowMs);
+    const todayKey = getMadridDateKey(nowMs);
+    const tomorrowKey = getMadridDateKey(nowMs + 24 * 60 * 60 * 1000);
+
+    // Quiet hours check for feeding reminder
+    const isQuietTime = (() => {
+      if (!prefs.quietHoursEnabled) return false;
+      const startH = Number(prefs.quietStart.split(':')[0] ?? 23);
+      const endH = Number(prefs.quietEnd.split(':')[0] ?? 7);
+      if (startH > endH) return hour >= startH || hour < endH;
+      return hour >= startH && hour < endH;
+    })();
+
+    // 1. Feeding interval reminder
+    if (summary24h.lastFeedMs && !family.activeFeedingTimer && !isQuietTime) {
+      const hoursSince = (nowMs - summary24h.lastFeedMs) / (1000 * 60 * 60);
+      if (hoursSince >= prefs.feedingIntervalHours) {
+        list.push({
+          id: `toma-${Math.floor(summary24h.lastFeedMs / 60000)}`,
+          kind: 'toma',
+          title: `Han pasado ${Math.floor(hoursSince)} h desde la última toma`,
+          body: `Si ${family.babyName} da señales de hambre, puedes iniciar la toma en un toque.`,
+        });
+      }
+    }
+
+    // 2. Afternoon diaper check (>= 16:00)
+    if (
+      prefs.diaperAfternoonAlert &&
+      hour >= 16 &&
+      summary24h.wetCount < summary24h.diaperRef.minWet
+    ) {
+      list.push({
+        id: `panal-${todayKey}`,
+        kind: 'panal',
+        title: 'Pañales por debajo de la referencia hoy',
+        body: `Lleváis ${summary24h.wetCount}/${summary24h.diaperRef.minWet} mojados en 24 h.`,
+      });
+    }
+
+    // 3. Scheduled medications & supplements due today
+    if (prefs.medsReminder) {
+      const currentHHMM = `${String(hour).padStart(2, '0')}:${String(
+        new Date(nowMs).getMinutes()
+      ).padStart(2, '0')}`;
+      for (const s of schedules) {
+        if (!s.enabled || s.kind === 'cita') continue;
+        if (s.lastTakenDateKey === todayKey) continue;
+        if (s.timeHHMM && currentHHMM >= s.timeHHMM) {
+          list.push({
+            id: `med-${s.id}-${todayKey}`,
+            kind: 'medicacion',
+            title: `Recordatorio (${s.target === 'bebe' ? family.babyName : 'Mamá'}): ${s.title}`,
+            body: s.dosage ? `Pauta: ${s.dosage} · Hora: ${s.timeHHMM}` : `Hora prevista: ${s.timeHHMM}`,
+          });
+        }
+      }
+    }
+
+    // 4. Mother daily check-in (>= 17:00)
+    if (prefs.mamaCheckinReminder && hour >= 17) {
+      const doneToday = mamaCheckins.some((c) => c.dateKey === todayKey);
+      if (!doneToday) {
+        list.push({
+          id: `mama-${todayKey}`,
+          kind: 'mama',
+          title: '¿Cómo te encuentras hoy?',
+          body: 'Check-in rápido de Mamá en 20 segundos en la pestaña Mamá.',
+        });
+      }
+    }
+
+    // 5. Appointments tomorrow
+    if (prefs.appointmentsReminder) {
+      for (const s of schedules) {
+        if (s.kind !== 'cita' || s.completed || !s.dateISO) continue;
+        const apptKey = s.dateISO.slice(0, 10);
+        if (apptKey === tomorrowKey || apptKey === todayKey) {
+          list.push({
+            id: `cita-${s.id}-${apptKey}`,
+            kind: 'cita',
+            title: apptKey === todayKey ? `Cita hoy: ${s.title}` : `Cita mañana: ${s.title}`,
+            body: s.timeHHMM ? `Hora: ${s.timeHHMM}` : 'Revisa la pestaña Salud.',
+          });
+        }
+      }
+    }
+
+    return list.filter((r) => !dismissedReminderIds.includes(r.id));
+  }, [family, summary24h, profile?.notificationPrefs, nowMs, schedules, mamaCheckins, dismissedReminderIds]);
+
+  // Fire browser Notification when a new reminder or red alert appears (if permission granted)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    if (Notification.permission !== 'granted') return;
+
+    const triggerNotif = (id: string, title: string, body: string) => {
+      if (lastNotifiedRef.current[id]) return;
+      lastNotifiedRef.current[id] = Date.now();
+      const notifIcon = `${import.meta.env.BASE_URL}pwa-192x192.png`;
+      try {
+        new Notification(title, { body, icon: notifIcon });
+      } catch {
+        // iOS Safari requires ServiceWorkerRegistration.showNotification
+        navigator.serviceWorker?.ready
+          .then((reg) => reg.showNotification(title, { body, icon: notifIcon }))
+          .catch(() => {});
+      }
+    };
+
+    for (const r of activeReminders) {
+      triggerNotif(r.id, `Nido · ${r.title}`, r.body);
+    }
+    for (const a of alerts.filter((x) => !x.resolved && x.severity === 'red')) {
+      triggerNotif(`alert-${a.id}`, `Nido · ALERTA: ${a.title}`, a.message);
+    }
+  }, [activeReminders, alerts]);
+
+  const dismissReminder = useCallback((id: string) => {
+    setDismissedReminderIds((prev) => [...prev, id]);
+  }, []);
+
+  const signOut = useCallback(async () => {
+    await firebaseSignOut(auth);
+  }, []);
+
+  const refreshUser = useCallback(async () => {
+    if (!auth.currentUser) return;
+    await auth.currentUser.reload();
+    setUser({ ...auth.currentUser } as User);
+  }, []);
+
+  const createFamily = useCallback(
+    async (input: CreateFamilyInput) => {
+      if (!user) throw new Error('Sesión no iniciada');
+      if (!user.emailVerified) throw new Error('Verifica tu correo antes de continuar.');
+
+      const cleanBabyName = input.babyName.trim().slice(0, 60);
+      if (!cleanBabyName) throw new Error('Escribe el nombre del bebé.');
+      const cleanMyName =
+        input.myName.trim().slice(0, 80) || (input.myRole === 'mama' ? 'Mamá' : 'Papá');
+      const weightNum = Number(input.birthWeightGrams);
+      const weeksNum = Number(input.gestationalWeeks);
+      if (!Number.isFinite(weightNum) || weightNum < 400 || weightNum > 7000) {
+        throw new Error('El peso al nacer debe estar entre 400 y 7000 g.');
+      }
+      if (!Number.isFinite(weeksNum) || weeksNum < 22 || weeksNum > 44) {
+        throw new Error('Las semanas de gestación deben estar entre 22 y 44.');
+      }
+
+      const familyId = makeId('fam_');
+      const inviteCode = makeInviteCode();
+      const userRef = doc(db, 'users', user.uid);
+
+      let existingUserCreatedAt: unknown = profile?.createdAt ?? null;
+      let existingNotifPrefs = profile?.notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS;
+      if (!profile) {
+        try {
+          const existingSnap = await getDoc(userRef);
+          if (existingSnap.exists()) {
+            const data = existingSnap.data() as UserProfile;
+            existingUserCreatedAt = data.createdAt ?? null;
+            if (data.notificationPrefs) existingNotifPrefs = data.notificationPrefs;
+          }
+        } catch {
+          // Offline or no existing doc; proceed with serverTimestamp
+        }
+      }
+
+      const batch = writeBatch(db);
+
+      const famRef = doc(db, 'families', familyId);
+      const familyPayload: Omit<FamilyDoc, 'id'> = {
+        babyName: cleanBabyName,
+        birthDateTime: input.birthDateTime,
+        birthWeightGrams: weightNum,
+        gestationalWeeks: weeksNum,
+        feedingType: input.feedingType,
+        deliveryType: input.deliveryType,
+        hadEpisiotomyOrTear: input.hadEpisiotomyOrTear,
+        inviteCode,
+        createdBy: user.uid,
+        memberUids: [user.uid],
+        lastBreastUsed: 'derecho',
+        lastPoopColor: 'meconio',
+        activeFeedingTimer: null,
+        activeSleepTimer: null,
+        nightMode: 'auto',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      batch.set(famRef, familyPayload);
+
+      const memberRef = doc(db, 'families', familyId, 'members', user.uid);
+      const memberPayload: FamilyMember = {
+        uid: user.uid,
+        role: input.myRole,
+        displayName: cleanMyName,
+        joinedAt: serverTimestamp(),
+      };
+      batch.set(memberRef, memberPayload);
+
+      const inviteRef = doc(db, 'invites', inviteCode);
+      batch.set(inviteRef, {
+        inviteCode,
+        familyId,
+        babyName: cleanBabyName,
+        createdBy: user.uid,
+        memberCount: 1,
+        createdAt: serverTimestamp(),
+      });
+
+      const userPayload: UserProfile = {
+        uid: user.uid,
+        displayName: cleanMyName,
+        role: input.myRole,
+        familyId,
+        notificationPrefs: existingNotifPrefs,
+        createdAt: existingUserCreatedAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      batch.set(userRef, userPayload, { merge: true });
+
+      try {
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `families/${familyId}`);
+      }
+
+      // Transition immediately in UI state (listeners will keep syncing in background)
+      setProfile(userPayload);
+      setFamily({ id: familyId, ...familyPayload });
+      setMembers([memberPayload]);
+      setFamilyLoading(false);
+
+      // Seed initial schedules in a separate batch AFTER families/{familyId} exists
+      // so isFamilyMember(familyId) evaluates to true in Firestore security rules.
+      try {
+        const seedBatch = writeBatch(db);
+        const vitDRef = doc(db, 'families', familyId, 'schedules', makeId('sch_'));
+        seedBatch.set(vitDRef, {
+          target: 'bebe',
+          kind: 'suplemento',
+          title: 'Vitamina D (si pautada por pediatra)',
+          timeHHMM: '10:00',
+          dosage: '1 dosis diaria',
+          enabled: false,
+          authorUid: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        const birthMs = new Date(input.birthDateTime).getTime();
+        if (!Number.isNaN(birthMs)) {
+          const week6Date = getMadridDateKey(birthMs + 42 * 24 * 60 * 60 * 1000);
+          const revRef = doc(db, 'families', familyId, 'schedules', makeId('sch_'));
+          seedBatch.set(revRef, {
+            target: 'mama',
+            kind: 'cita',
+            title: 'Revisión posparto (6 semanas)',
+            dateISO: week6Date,
+            timeHHMM: '10:00',
+            enabled: true,
+            completed: false,
+            authorUid: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await seedBatch.commit();
+      } catch (seedErr) {
+        console.warn('No se pudieron crear las pautas iniciales:', seedErr);
+      }
+    },
+    [user, profile]
+  );
+
+  const joinFamily = useCallback(
+    async (rawCode: string, role: ParentRole, displayName: string) => {
+      if (!user) throw new Error('Sesión no iniciada');
+      if (!user.emailVerified) throw new Error('Verifica tu correo antes de continuar.');
+      const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (code.length < 6) {
+        throw new Error('El código de invitación no es válido.');
+      }
+
+      const inviteRef = doc(db, 'invites', code);
+      let inviteSnap;
+      try {
+        inviteSnap = await getDoc(inviteRef);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, `invites/${code}`);
+      }
+
+      if (!inviteSnap.exists()) {
+        throw new Error('No hemos encontrado ninguna familia con ese código.');
+      }
+      const inviteData = inviteSnap.data() as {
+        familyId: string;
+        createdBy: string;
+        memberCount: number;
+      };
+      if (inviteData.memberCount >= 2) {
+        throw new Error('Esta familia ya tiene los dos miembros registrados (Mamá y Papá).');
+      }
+      if (inviteData.createdBy === user.uid) {
+        throw new Error('Ya perteneces a esta familia.');
+      }
+
+      const familyId = inviteData.familyId;
+      const cleanName = displayName.trim().slice(0, 80) || (role === 'mama' ? 'Mamá' : 'Papá');
+      const userRef = doc(db, 'users', user.uid);
+
+      let existingUserCreatedAt: unknown = profile?.createdAt ?? null;
+      let existingNotifPrefs = profile?.notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS;
+      if (!profile) {
+        try {
+          const existingSnap = await getDoc(userRef);
+          if (existingSnap.exists()) {
+            const data = existingSnap.data() as UserProfile;
+            existingUserCreatedAt = data.createdAt ?? null;
+            if (data.notificationPrefs) existingNotifPrefs = data.notificationPrefs;
+          }
+        } catch {
+          // Proceed with serverTimestamp
+        }
+      }
+
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'families', familyId), {
+        memberUids: [inviteData.createdBy, user.uid],
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'families', familyId, 'members', user.uid), {
+        uid: user.uid,
+        role,
+        displayName: cleanName,
+        joinedAt: serverTimestamp(),
+      });
+      batch.update(inviteRef, { memberCount: 2 });
+      const userPayload: UserProfile = {
+        uid: user.uid,
+        displayName: cleanName,
+        role,
+        familyId,
+        notificationPrefs: existingNotifPrefs,
+        createdAt: existingUserCreatedAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      batch.set(userRef, userPayload, { merge: true });
+
+      try {
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `families/${familyId}`);
+      }
+
+      setProfile(userPayload);
+      try {
+        const famSnap = await getDoc(doc(db, 'families', familyId));
+        if (famSnap.exists()) {
+          setFamily({ id: famSnap.id, ...(famSnap.data() as Omit<FamilyDoc, 'id'>) });
+          setFamilyLoading(false);
+        }
+      } catch {
+        // Real-time listener will populate family
+      }
+    },
+    [user, profile]
+  );
+
+  const updateFamilyConfig = useCallback(
+    async (patch: Partial<FamilyDoc>) => {
+      if (!family) return;
+      const famRef = doc(db, 'families', family.id);
+      const allowed: Record<string, unknown> = { updatedAt: serverTimestamp() };
+      const keys: (keyof FamilyDoc)[] = [
+        'babyName',
+        'birthDateTime',
+        'birthWeightGrams',
+        'gestationalWeeks',
+        'feedingType',
+        'deliveryType',
+        'hadEpisiotomyOrTear',
+        'lastBreastUsed',
+        'lastPoopColor',
+        'nightMode',
+      ];
+      for (const k of keys) {
+        if (patch[k] !== undefined) allowed[k] = patch[k];
+      }
+      try {
+        await updateDoc(famRef, allowed);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}`);
+      }
+    },
+    [family]
+  );
+
+  const updateNightMode = useCallback(
+    async (mode: NightModePref) => {
+      await updateFamilyConfig({ nightMode: mode });
+    },
+    [updateFamilyConfig]
+  );
+
+  const updateNotificationPrefs = useCallback(
+    async (prefs: NotificationPrefs) => {
+      if (!user) return;
+      const userRef = doc(db, 'users', user.uid);
+      try {
+        await setDoc(
+          userRef,
+          {
+            uid: user.uid,
+            displayName: profile?.displayName ?? (myRole === 'mama' ? 'Mamá' : 'Papá'),
+            role: myRole,
+            familyId: activeFamilyId ?? '',
+            notificationPrefs: prefs,
+            createdAt: profile?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
+      }
+    },
+    [user, profile, myRole, activeFamilyId]
+  );
+
+  const enablePushNotifications = useCallback(async () => {
+    const res = await requestFcmTokenIfAvailable();
+    if (res.granted && user) {
+      const userRef = doc(db, 'users', user.uid);
+      const nextPrefs: NotificationPrefs = {
+        ...(profile?.notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS),
+        enabled: true,
+      };
+      try {
+        await setDoc(
+          userRef,
+          {
+            uid: user.uid,
+            displayName: profile?.displayName ?? (myRole === 'mama' ? 'Mamá' : 'Papá'),
+            role: myRole,
+            familyId: activeFamilyId ?? '',
+            ...(res.token ? { fcmToken: res.token } : {}),
+            notificationPrefs: nextPrefs,
+            createdAt: profile?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
+      }
+    }
+    return { granted: res.granted, reason: res.reason };
+  }, [user, profile, myRole, activeFamilyId]);
+
+  const logQuickEvent = useCallback(
+    async (
+      type: CareEventType,
+      details: Record<string, unknown>,
+      options?: {
+        timestampMs?: number;
+        endTimestampMs?: number;
+        notes?: string;
+        toastLabel?: string;
+        lastBreastUsed?: BreastSide;
+        lastPoopColor?: PoopColorId;
+      }
+    ): Promise<string | null> => {
+      if (!user || !family) return null;
+      const eventId = makeId('ev_');
+      const ts = options?.timestampMs ?? Date.now();
+      const batch = writeBatch(db);
+      const evRef = doc(db, 'families', family.id, 'events', eventId);
+
+      const docPayload: Record<string, unknown> = {
+        type,
+        timestampMs: ts,
+        authorUid: user.uid,
+        authorRole: myRole,
+        details,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (options?.endTimestampMs !== undefined) {
+        docPayload.endTimestampMs = options.endTimestampMs;
+      }
+      if (options?.notes && options.notes.trim()) {
+        docPayload.notes = options.notes.trim().slice(0, 500);
+      }
+
+      batch.set(evRef, docPayload);
+
+      const famPatch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+      let shouldUpdateFam = false;
+      if (options?.lastBreastUsed) {
+        famPatch.lastBreastUsed = options.lastBreastUsed;
+        shouldUpdateFam = true;
+      }
+      if (options?.lastPoopColor) {
+        famPatch.lastPoopColor = options.lastPoopColor;
+        shouldUpdateFam = true;
+      }
+      if (shouldUpdateFam) {
+        batch.update(doc(db, 'families', family.id), famPatch);
+      }
+
+      // Automatic shared red alerts for both mobile devices
+      const alertRefs: { severity: 'red' | 'amber'; title: string; message: string }[] = [];
+      if (type === 'diaper' && details.poopColor === 'palido') {
+        alertRefs.push({
+          severity: 'red',
+          title: 'Heces pálidas / blancas / grises',
+          message: 'Se ha registrado un pañal con heces muy pálidas. Consulta con tu pediatra lo antes posible.',
+        });
+      }
+      if (type === 'temperature' && Number(details.tempC ?? 0) >= 38 && dayOfLife < 90) {
+        alertRefs.push({
+          severity: 'red',
+          title: `Fiebre de ${details.tempC} °C en recién nacido`,
+          message: 'Temperatura ≥ 38 °C en bebé menor de 3 meses. Acude a urgencias (112).',
+        });
+      }
+      for (const al of alertRefs) {
+        const alRef = doc(db, 'families', family.id, 'alerts', makeId('al_'));
+        batch.set(alRef, {
+          severity: al.severity,
+          target: 'bebe',
+          title: al.title,
+          message: al.message,
+          resolved: false,
+          createdByUid: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      try {
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `families/${family.id}/events/${eventId}`);
+      }
+
+      setToast({
+        id: makeId('t_'),
+        eventId,
+        label: options?.toastLabel ?? 'Guardado',
+        expiresAt: Date.now() + 5000,
+      });
+
+      return eventId;
+    },
+    [user, family, myRole, dayOfLife]
+  );
+
+  const updateCareEvent = useCallback(
+    async (eventId: string, patch: Partial<CareEvent>) => {
+      if (!family) return;
+      const evRef = doc(db, 'families', family.id, 'events', eventId);
+      const allowed: Record<string, unknown> = { updatedAt: serverTimestamp() };
+      if (patch.type !== undefined) allowed.type = patch.type;
+      if (patch.timestampMs !== undefined) allowed.timestampMs = patch.timestampMs;
+      if (patch.endTimestampMs !== undefined) allowed.endTimestampMs = patch.endTimestampMs;
+      if (patch.authorRole !== undefined) allowed.authorRole = patch.authorRole;
+      if (patch.details !== undefined) allowed.details = patch.details;
+      if (patch.notes !== undefined) allowed.notes = patch.notes.slice(0, 500);
+      try {
+        await updateDoc(evRef, allowed);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}/events/${eventId}`);
+      }
+    },
+    [family]
+  );
+
+  const deleteCareEvent = useCallback(
+    async (eventId: string) => {
+      if (!family) return;
+      try {
+        await deleteDoc(doc(db, 'families', family.id, 'events', eventId));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, `families/${family.id}/events/${eventId}`);
+      }
+    },
+    [family]
+  );
+
+  const undoToastEvent = useCallback(async () => {
+    if (!toast) return;
+    const idToDelete = toast.eventId;
+    setToast(null);
+    await deleteCareEvent(idToDelete);
+  }, [toast, deleteCareEvent]);
+
+  const startFeedingTimer = useCallback(
+    async (side: BreastSide) => {
+      if (!user || !family) return;
+      const now = Date.now();
+      const timer: ActiveFeedingTimer = {
+        id: makeId('ft_'),
+        startedAtMs: now,
+        currentSide: side,
+        sideStartedAtMs: now,
+        leftAccumMs: 0,
+        rightAccumMs: 0,
+        startedByUid: user.uid,
+        startedByRole: myRole,
+      };
+      try {
+        await updateDoc(doc(db, 'families', family.id), {
+          activeFeedingTimer: timer,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}`);
+      }
+    },
+    [user, family, myRole]
+  );
+
+  const switchFeedingTimerSide = useCallback(async () => {
+    if (!family?.activeFeedingTimer) return;
+    const t = family.activeFeedingTimer;
+    const now = Date.now();
+    const elapsed = Math.max(0, now - t.sideStartedAtMs);
+    const nextSide: BreastSide = t.currentSide === 'izquierdo' ? 'derecho' : 'izquierdo';
+    const nextTimer: ActiveFeedingTimer = {
+      ...t,
+      currentSide: nextSide,
+      sideStartedAtMs: now,
+      leftAccumMs: t.leftAccumMs + (t.currentSide === 'izquierdo' ? elapsed : 0),
+      rightAccumMs: t.rightAccumMs + (t.currentSide === 'derecho' ? elapsed : 0),
+    };
+    try {
+      await updateDoc(doc(db, 'families', family.id), {
+        activeFeedingTimer: nextTimer,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}`);
+    }
+  }, [family]);
+
+  const stopFeedingTimer = useCallback(async () => {
+    if (!user || !family?.activeFeedingTimer) return;
+    const t = family.activeFeedingTimer;
+    const now = Date.now();
+    const elapsed = Math.max(0, now - t.sideStartedAtMs);
+    const leftSeconds = Math.max(
+      1,
+      Math.round((t.leftAccumMs + (t.currentSide === 'izquierdo' ? elapsed : 0)) / 1000)
+    );
+    const rightSeconds = Math.max(
+      0,
+      Math.round((t.rightAccumMs + (t.currentSide === 'derecho' ? elapsed : 0)) / 1000)
+    );
+    const finalLeft = t.leftAccumMs === 0 && t.currentSide === 'derecho' ? 0 : leftSeconds;
+    const finalRight = t.rightAccumMs === 0 && t.currentSide === 'izquierdo' ? 0 : Math.max(1, rightSeconds);
+    const totalSeconds = Math.max(1, finalLeft + finalRight);
+
+    const eventId = makeId('ev_');
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'families', family.id, 'events', eventId), {
+      type: 'feeding',
+      timestampMs: t.startedAtMs,
+      endTimestampMs: Math.max(t.startedAtMs, now),
+      authorUid: user.uid,
+      authorRole: myRole,
+      details: {
+        leftSeconds: finalLeft,
+        rightSeconds: finalRight,
+        durationSeconds: totalSeconds,
+        endedSide: t.currentSide,
+        tags: [],
+      },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'families', family.id), {
+      activeFeedingTimer: null,
+      lastBreastUsed: t.currentSide,
+      updatedAt: serverTimestamp(),
+    });
+
+    try {
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `families/${family.id}/events/${eventId}`);
+    }
+
+    setToast({
+      id: makeId('t_'),
+      eventId,
+      label: 'Toma guardada',
+      expiresAt: Date.now() + 5000,
+    });
+  }, [user, family, myRole]);
+
+  const cancelFeedingTimer = useCallback(async () => {
+    if (!family) return;
+    try {
+      await updateDoc(doc(db, 'families', family.id), {
+        activeFeedingTimer: null,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}`);
+    }
+  }, [family]);
+
+  const startSleepTimer = useCallback(async () => {
+    if (!user || !family) return;
+    const timer: ActiveSleepTimer = {
+      id: makeId('sl_'),
+      startedAtMs: Date.now(),
+      startedByUid: user.uid,
+      startedByRole: myRole,
+    };
+    try {
+      await updateDoc(doc(db, 'families', family.id), {
+        activeSleepTimer: timer,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}`);
+    }
+  }, [user, family, myRole]);
+
+  const stopSleepTimer = useCallback(async () => {
+    if (!user || !family?.activeSleepTimer) return;
+    const t = family.activeSleepTimer;
+    const now = Date.now();
+    const eventId = makeId('ev_');
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'families', family.id, 'events', eventId), {
+      type: 'sleep',
+      timestampMs: t.startedAtMs,
+      endTimestampMs: Math.max(t.startedAtMs, now),
+      authorUid: user.uid,
+      authorRole: myRole,
+      details: {
+        durationSeconds: Math.max(60, Math.round((now - t.startedAtMs) / 1000)),
+      },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'families', family.id), {
+      activeSleepTimer: null,
+      updatedAt: serverTimestamp(),
+    });
+    try {
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `families/${family.id}/events/${eventId}`);
+    }
+    setToast({
+      id: makeId('t_'),
+      eventId,
+      label: 'Sueño guardado',
+      expiresAt: Date.now() + 5000,
+    });
+  }, [user, family, myRole]);
+
+  const cancelSleepTimer = useCallback(async () => {
+    if (!family) return;
+    try {
+      await updateDoc(doc(db, 'families', family.id), {
+        activeSleepTimer: null,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}`);
+    }
+  }, [family]);
+
+  const saveMamaCheckin = useCallback(
+    async (
+      payload: Omit<MamaCheckin, 'id' | 'authorUid' | 'authorRole' | 'createdAt' | 'updatedAt'>
+    ) => {
+      if (!user || !family) return;
+      const id = makeId('mc_');
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'families', family.id, 'mamaCheckins', id), {
+        ...payload,
+        authorUid: user.uid,
+        authorRole: myRole,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (payload.redFlags && payload.redFlags.length > 0 && !payload.isPrivate) {
+        const alRef = doc(db, 'families', family.id, 'alerts', makeId('al_'));
+        batch.set(alRef, {
+          severity: 'red',
+          target: 'mama',
+          title: 'Signo de alarma posparto (Mamá)',
+          message: 'Se ha marcado un signo de alarma en el check-in de Mamá. Llama a tu matrona o acude a urgencias (112).',
+          resolved: false,
+          createdByUid: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      try {
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `families/${family.id}/mamaCheckins/${id}`);
+      }
+    },
+    [user, family, myRole]
+  );
+
+  const addMilkStash = useCallback(
+    async (
+      item: Omit<MilkStashItem, 'id' | 'authorUid' | 'authorRole' | 'createdAt' | 'updatedAt'>
+    ) => {
+      if (!user || !family) return;
+      const id = makeId('mk_');
+      try {
+        await setDoc(doc(db, 'families', family.id, 'milkStash', id), {
+          ...item,
+          authorUid: user.uid,
+          authorRole: myRole,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `families/${family.id}/milkStash/${id}`);
+      }
+    },
+    [user, family, myRole]
+  );
+
+  const updateMilkStashStatus = useCallback(
+    async (id: string, status: MilkStashItem['status']) => {
+      if (!family) return;
+      try {
+        await updateDoc(doc(db, 'families', family.id, 'milkStash', id), {
+          status,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}/milkStash/${id}`);
+      }
+    },
+    [family]
+  );
+
+  const addSchedule = useCallback(
+    async (item: Omit<ScheduleItem, 'id' | 'authorUid' | 'createdAt' | 'updatedAt'>) => {
+      if (!user || !family) return;
+      const id = makeId('sc_');
+      try {
+        await setDoc(doc(db, 'families', family.id, 'schedules', id), {
+          ...item,
+          title: item.title.trim().slice(0, 120),
+          authorUid: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `families/${family.id}/schedules/${id}`);
+      }
+    },
+    [user, family]
+  );
+
+  const toggleScheduleTakenToday = useCallback(
+    async (item: ScheduleItem) => {
+      if (!family) return;
+      const todayKey = getMadridDateKey(Date.now());
+      const nextKey = item.lastTakenDateKey === todayKey ? '' : todayKey;
+      try {
+        await updateDoc(doc(db, 'families', family.id, 'schedules', item.id), {
+          lastTakenDateKey: nextKey,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}/schedules/${item.id}`);
+      }
+    },
+    [family]
+  );
+
+  const toggleScheduleCompleted = useCallback(
+    async (item: ScheduleItem) => {
+      if (!family) return;
+      try {
+        await updateDoc(doc(db, 'families', family.id, 'schedules', item.id), {
+          completed: !item.completed,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}/schedules/${item.id}`);
+      }
+    },
+    [family]
+  );
+
+  const deleteSchedule = useCallback(
+    async (id: string) => {
+      if (!family) return;
+      try {
+        await deleteDoc(doc(db, 'families', family.id, 'schedules', id));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, `families/${family.id}/schedules/${id}`);
+      }
+    },
+    [family]
+  );
+
+  const createFamilyAlert = useCallback(
+    async (severity: 'amber' | 'red', target: 'bebe' | 'mama', title: string, message: string) => {
+      if (!user || !family) return;
+      const id = makeId('al_');
+      try {
+        await setDoc(doc(db, 'families', family.id, 'alerts', id), {
+          severity,
+          target,
+          title: title.slice(0, 140),
+          message: message.slice(0, 500),
+          resolved: false,
+          createdByUid: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `families/${family.id}/alerts/${id}`);
+      }
+    },
+    [user, family]
+  );
+
+  const resolveAlert = useCallback(
+    async (id: string) => {
+      if (!family) return;
+      try {
+        await updateDoc(doc(db, 'families', family.id, 'alerts', id), {
+          resolved: true,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}/alerts/${id}`);
+      }
+    },
+    [family]
+  );
+
+  const exportBackupJson = useCallback(() => {
+    if (!family) return;
+    const payload = {
+      app: 'Nido',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      babyConfig: {
+        babyName: family.babyName,
+        birthDateTime: family.birthDateTime,
+        birthWeightGrams: family.birthWeightGrams,
+        gestationalWeeks: family.gestationalWeeks,
+        feedingType: family.feedingType,
+        deliveryType: family.deliveryType,
+        hadEpisiotomyOrTear: family.hadEpisiotomyOrTear,
+        nightMode: family.nightMode ?? 'auto',
+      },
+      events: events.map((e) => ({
+        type: e.type,
+        timestampMs: e.timestampMs,
+        ...(e.endTimestampMs !== undefined ? { endTimestampMs: e.endTimestampMs } : {}),
+        authorRole: e.authorRole,
+        details: e.details ?? {},
+        ...(e.notes ? { notes: e.notes } : {}),
+      })),
+      mamaCheckins: mamaCheckins.map((c) => ({
+        dateKey: c.dateKey,
+        timestampMs: c.timestampMs,
+        authorRole: c.authorRole,
+        mood: c.mood,
+        bleeding: c.bleeding,
+        pain: c.pain,
+        isPrivate: c.isPrivate,
+        ...(c.optional ? { optional: c.optional } : {}),
+        ...(c.redFlags ? { redFlags: c.redFlags } : {}),
+      })),
+      milkStash: milkStash.map((m) => ({
+        amountMl: m.amountMl,
+        storage: m.storage,
+        pumpedAtMs: m.pumpedAtMs,
+        status: m.status,
+        authorRole: m.authorRole,
+        ...(m.notes ? { notes: m.notes } : {}),
+      })),
+      schedules: schedules.map((s) => ({
+        target: s.target,
+        kind: s.kind,
+        title: s.title,
+        ...(s.timeHHMM ? { timeHHMM: s.timeHHMM } : {}),
+        ...(s.dateISO ? { dateISO: s.dateISO } : {}),
+        ...(s.dosage ? { dosage: s.dosage } : {}),
+        enabled: s.enabled,
+        ...(s.completed !== undefined ? { completed: s.completed } : {}),
+        ...(s.lastTakenDateKey ? { lastTakenDateKey: s.lastTakenDateKey } : {}),
+      })),
+    };
+
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Nido_copia_${family.babyName.replace(/\s+/g, '_')}_${getMadridDateKey(Date.now())}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [family, events, mamaCheckins, milkStash, schedules]);
+
+  const exportEventsCsv = useCallback(() => {
+    if (!family) return;
+    const escapeCsv = (val: unknown): string => {
+      const str = String(val ?? '').replace(/"/g, '""');
+      return `"${str}"`;
+    };
+    const header = ['Fecha_Hora_Inicio', 'Fecha_Hora_Fin', 'Tipo', 'Autor', 'Detalles', 'Notas'];
+    const rows = events.map((e) => [
+      new Date(e.timestampMs).toLocaleString('es-ES', { timeZone: 'Europe/Madrid', hour12: false }),
+      e.endTimestampMs
+        ? new Date(e.endTimestampMs).toLocaleString('es-ES', {
+            timeZone: 'Europe/Madrid',
+            hour12: false,
+          })
+        : '',
+      e.type,
+      e.authorRole === 'mama' ? 'Mamá' : 'Papá',
+      JSON.stringify(e.details ?? {}),
+      e.notes ?? '',
+    ]);
+    const csvContent =
+      '\uFEFF' + [header.map(escapeCsv).join(';'), ...rows.map((r) => r.map(escapeCsv).join(';'))].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Nido_registros_${family.babyName.replace(/\s+/g, '_')}_${getMadridDateKey(Date.now())}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [family, events]);
+
+  const importBackupJson = useCallback(
+    async (rawJson: string): Promise<{ importedCount: number }> => {
+      if (!user || !family) throw new Error('Sesión no iniciada.');
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      } catch {
+        throw new Error('El archivo no es un JSON válido.');
+      }
+      if (!parsed || typeof parsed !== 'object' || parsed.app !== 'Nido') {
+        throw new Error('Este archivo no corresponde a una copia de seguridad válida de Nido.');
+      }
+
+      const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+      let importedCount = 0;
+
+      if (parsed.babyConfig && typeof parsed.babyConfig === 'object') {
+        const cfg = parsed.babyConfig as Record<string, unknown>;
+        ops.push((b) =>
+          b.update(doc(db, 'families', family.id), {
+            ...(typeof cfg.babyName === 'string' && cfg.babyName.trim()
+              ? { babyName: cfg.babyName.trim().slice(0, 60) }
+              : {}),
+            ...(typeof cfg.birthDateTime === 'string' && cfg.birthDateTime.length >= 10
+              ? { birthDateTime: cfg.birthDateTime.slice(0, 40) }
+              : {}),
+            ...(typeof cfg.birthWeightGrams === 'number' &&
+            cfg.birthWeightGrams >= 400 &&
+            cfg.birthWeightGrams <= 7000
+              ? { birthWeightGrams: cfg.birthWeightGrams }
+              : {}),
+            ...(typeof cfg.gestationalWeeks === 'number' &&
+            cfg.gestationalWeeks >= 22 &&
+            cfg.gestationalWeeks <= 44
+              ? { gestationalWeeks: cfg.gestationalWeeks }
+              : {}),
+            ...(cfg.feedingType === 'lactancia_materna' ||
+            cfg.feedingType === 'mixta' ||
+            cfg.feedingType === 'formula'
+              ? { feedingType: cfg.feedingType }
+              : {}),
+            ...(cfg.deliveryType === 'vaginal' ||
+            cfg.deliveryType === 'vaginal_instrumental' ||
+            cfg.deliveryType === 'cesarea'
+              ? { deliveryType: cfg.deliveryType }
+              : {}),
+            ...(typeof cfg.hadEpisiotomyOrTear === 'boolean'
+              ? { hadEpisiotomyOrTear: cfg.hadEpisiotomyOrTear }
+              : {}),
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+
+      const allowedEventTypes = new Set([
+        'feeding',
+        'bottle',
+        'pumping',
+        'diaper',
+        'sleep',
+        'bath',
+        'umbilical',
+        'nails',
+        'cream',
+        'temperature',
+        'weight',
+        'jaundice',
+        'medication_log',
+        'note',
+      ]);
+
+      if (Array.isArray(parsed.events)) {
+        for (const item of parsed.events) {
+          if (!item || typeof item !== 'object') continue;
+          const ev = item as Record<string, unknown>;
+          if (typeof ev.type !== 'string' || !allowedEventTypes.has(ev.type)) continue;
+          if (typeof ev.timestampMs !== 'number' || ev.timestampMs <= 0) continue;
+          const id = makeId('imp_ev_');
+          const role: ParentRole = ev.authorRole === 'papa' ? 'papa' : 'mama';
+          const endMs =
+            typeof ev.endTimestampMs === 'number' && ev.endTimestampMs >= ev.timestampMs
+              ? ev.endTimestampMs
+              : undefined;
+          const notes = typeof ev.notes === 'string' && ev.notes.trim() ? ev.notes.trim().slice(0, 500) : undefined;
+          const details = ev.details && typeof ev.details === 'object' ? ev.details : {};
+          ops.push((b) =>
+            b.set(doc(db, 'families', family.id, 'events', id), {
+              type: ev.type,
+              timestampMs: ev.timestampMs,
+              ...(endMs !== undefined ? { endTimestampMs: endMs } : {}),
+              authorUid: user.uid,
+              authorRole: role,
+              details,
+              ...(notes ? { notes } : {}),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+          importedCount += 1;
+        }
+      }
+
+      if (Array.isArray(parsed.mamaCheckins)) {
+        for (const item of parsed.mamaCheckins) {
+          if (!item || typeof item !== 'object') continue;
+          const mc = item as Record<string, unknown>;
+          if (typeof mc.dateKey !== 'string' || mc.dateKey.length !== 10) continue;
+          if (typeof mc.timestampMs !== 'number' || mc.timestampMs <= 0) continue;
+          const moodNum = Number(mc.mood);
+          if (!Number.isInteger(moodNum) || moodNum < 1 || moodNum > 5) continue;
+          if (mc.bleeding !== 'escaso' && mc.bleeding !== 'moderado' && mc.bleeding !== 'abundante') continue;
+          if (mc.pain !== 'nada' && mc.pain !== 'leve' && mc.pain !== 'moderado' && mc.pain !== 'fuerte') continue;
+          const id = makeId('imp_mc_');
+          const role: ParentRole = mc.authorRole === 'papa' ? 'papa' : 'mama';
+          const redFlags = Array.isArray(mc.redFlags)
+            ? mc.redFlags.filter((x): x is string => typeof x === 'string').slice(0, 10)
+            : undefined;
+          ops.push((b) =>
+            b.set(doc(db, 'families', family.id, 'mamaCheckins', id), {
+              dateKey: mc.dateKey,
+              timestampMs: mc.timestampMs,
+              authorUid: user.uid,
+              authorRole: role,
+              mood: moodNum,
+              bleeding: mc.bleeding,
+              pain: mc.pain,
+              isPrivate: Boolean(mc.isPrivate),
+              ...(mc.optional && typeof mc.optional === 'object' ? { optional: mc.optional } : {}),
+              ...(redFlags ? { redFlags } : {}),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+          importedCount += 1;
+        }
+      }
+
+      if (Array.isArray(parsed.milkStash)) {
+        for (const item of parsed.milkStash) {
+          if (!item || typeof item !== 'object') continue;
+          const mk = item as Record<string, unknown>;
+          if (typeof mk.amountMl !== 'number' || mk.amountMl <= 0 || mk.amountMl > 1000) continue;
+          if (mk.storage !== 'nevera' && mk.storage !== 'congelador') continue;
+          if (typeof mk.pumpedAtMs !== 'number' || mk.pumpedAtMs <= 0) continue;
+          const status =
+            mk.status === 'usada' || mk.status === 'descartada' ? mk.status : 'disponible';
+          const id = makeId('imp_mk_');
+          const role: ParentRole = mk.authorRole === 'papa' ? 'papa' : 'mama';
+          const notes = typeof mk.notes === 'string' && mk.notes.trim() ? mk.notes.trim().slice(0, 300) : undefined;
+          ops.push((b) =>
+            b.set(doc(db, 'families', family.id, 'milkStash', id), {
+              amountMl: mk.amountMl,
+              storage: mk.storage,
+              pumpedAtMs: mk.pumpedAtMs,
+              status,
+              authorUid: user.uid,
+              authorRole: role,
+              ...(notes ? { notes } : {}),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+          importedCount += 1;
+        }
+      }
+
+      if (Array.isArray(parsed.schedules)) {
+        for (const item of parsed.schedules) {
+          if (!item || typeof item !== 'object') continue;
+          const sc = item as Record<string, unknown>;
+          if (sc.target !== 'bebe' && sc.target !== 'mama') continue;
+          if (sc.kind !== 'medicacion' && sc.kind !== 'suplemento' && sc.kind !== 'cita') continue;
+          if (typeof sc.title !== 'string' || !sc.title.trim()) continue;
+          const cleanTitle = sc.title.trim().slice(0, 120);
+          const id = makeId('imp_sc_');
+          ops.push((b) =>
+            b.set(doc(db, 'families', family.id, 'schedules', id), {
+              target: sc.target,
+              kind: sc.kind,
+              title: cleanTitle,
+              ...(typeof sc.timeHHMM === 'string' ? { timeHHMM: sc.timeHHMM.slice(0, 10) } : {}),
+              ...(typeof sc.dateISO === 'string' ? { dateISO: sc.dateISO.slice(0, 30) } : {}),
+              ...(typeof sc.dosage === 'string' ? { dosage: sc.dosage.slice(0, 80) } : {}),
+              enabled: Boolean(sc.enabled),
+              ...(typeof sc.completed === 'boolean' ? { completed: sc.completed } : {}),
+              ...(typeof sc.lastTakenDateKey === 'string'
+                ? { lastTakenDateKey: sc.lastTakenDateKey.slice(0, 16) }
+                : {}),
+              authorUid: user.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+          importedCount += 1;
+        }
+      }
+
+      // Commit in chunks of 350 writes
+      for (let i = 0; i < ops.length; i += 350) {
+        const batch = writeBatch(db);
+        for (const applyOp of ops.slice(i, i + 350)) {
+          applyOp(batch);
+        }
+        try {
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `families/${family.id}`);
+        }
+      }
+
+      return { importedCount };
+    },
+    [user, family]
+  );
+
+  const clearAllTestData = useCallback(async (): Promise<{
+    deletedCount: number;
+    partnerCheckinsRemaining: number;
+  }> => {
+    if (!user || !family) throw new Error('Sesión no iniciada.');
+    const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+    let deletedCount = 0;
+
+    for (const ev of events) {
+      ops.push((b) => b.delete(doc(db, 'families', family.id, 'events', ev.id)));
+      deletedCount += 1;
+    }
+    let partnerCheckinsRemaining = 0;
+    for (const mc of mamaCheckins) {
+      if (mc.authorUid === user.uid) {
+        ops.push((b) => b.delete(doc(db, 'families', family.id, 'mamaCheckins', mc.id)));
+        deletedCount += 1;
+      } else {
+        partnerCheckinsRemaining += 1;
+      }
+    }
+    for (const mk of milkStash) {
+      ops.push((b) => b.delete(doc(db, 'families', family.id, 'milkStash', mk.id)));
+      deletedCount += 1;
+    }
+    for (const sc of schedules) {
+      ops.push((b) => b.delete(doc(db, 'families', family.id, 'schedules', sc.id)));
+      deletedCount += 1;
+    }
+    for (const al of alerts) {
+      ops.push((b) => b.delete(doc(db, 'families', family.id, 'alerts', al.id)));
+      deletedCount += 1;
+    }
+
+    ops.push((b) =>
+      b.update(doc(db, 'families', family.id), {
+        activeFeedingTimer: null,
+        activeSleepTimer: null,
+        lastBreastUsed: 'derecho',
+        lastPoopColor: 'meconio',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    for (let i = 0; i < ops.length; i += 350) {
+      const batch = writeBatch(db);
+      for (const applyOp of ops.slice(i, i + 350)) {
+        applyOp(batch);
+      }
+      try {
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, `families/${family.id}`);
+      }
+    }
+
+    return { deletedCount, partnerCheckinsRemaining };
+  }, [user, family, events, mamaCheckins, milkStash, schedules, alerts]);
+
+  const value: NidoContextValue = {
+    authReady,
+    user,
+    profile,
+    family,
+    familyLoading,
+    members,
+    events,
+    mamaCheckins,
+    milkStash,
+    schedules,
+    alerts,
+    summary24h,
+    dayOfLife,
+    isDark,
+    nowMs,
+    toast,
+    dismissToast: () => setToast(null),
+    editingEvent,
+    setEditingEvent,
+    activeReminders,
+    dismissReminder,
+    signOut,
+    refreshUser,
+    createFamily,
+    joinFamily,
+    updateFamilyConfig,
+    updateNightMode,
+    updateNotificationPrefs,
+    enablePushNotifications,
+    logQuickEvent,
+    updateCareEvent,
+    deleteCareEvent,
+    undoToastEvent,
+    startFeedingTimer,
+    switchFeedingTimerSide,
+    stopFeedingTimer,
+    cancelFeedingTimer,
+    startSleepTimer,
+    stopSleepTimer,
+    cancelSleepTimer,
+    saveMamaCheckin,
+    addMilkStash,
+    updateMilkStashStatus,
+    addSchedule,
+    toggleScheduleTakenToday,
+    toggleScheduleCompleted,
+    deleteSchedule,
+    createFamilyAlert,
+    resolveAlert,
+    exportBackupJson,
+    exportEventsCsv,
+    importBackupJson,
+    clearAllTestData,
+  };
+
+  return <NidoContext.Provider value={value}>{children}</NidoContext.Provider>;
+};
+
+export function useNido(): NidoContextValue {
+  const ctx = useContext(NidoContext);
+  if (!ctx) throw new Error('useNido debe usarse dentro de NidoProvider');
+  return ctx;
+}

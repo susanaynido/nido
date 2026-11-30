@@ -1,0 +1,432 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global helper primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidInviteCode(code) {
+      return code is string && code.size() >= 6 && code.size() <= 12 && code.matches('^[A-Z0-9]+$');
+    }
+
+    function isValidRole(role) {
+      return role in ['mama', 'papa'];
+    }
+
+    function isFamilyMember(familyId) {
+      return isVerified()
+        && isValidId(familyId)
+        && exists(/databases/$(database)/documents/families/$(familyId))
+        && (request.auth.uid in get(/databases/$(database)/documents/families/$(familyId)).data.memberUids);
+    }
+
+    // 3. Validation blueprints
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'familyId', 'fcmToken', 'notificationPrefs', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && isValidRole(data.role)
+        && (!('familyId' in data) || (data.familyId is string && data.familyId.size() <= 128))
+        && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 512))
+        && (!('notificationPrefs' in data) || data.notificationPrefs is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInviteDoc(data) {
+      return data.keys().hasAll(['inviteCode', 'familyId', 'babyName', 'createdBy', 'memberCount', 'createdAt'])
+        && data.keys().hasOnly(['inviteCode', 'familyId', 'babyName', 'createdBy', 'memberCount', 'createdAt'])
+        && isValidInviteCode(data.inviteCode)
+        && isValidId(data.familyId)
+        && data.babyName is string && data.babyName.size() >= 1 && data.babyName.size() <= 60
+        && isValidId(data.createdBy)
+        && data.memberCount is int && (data.memberCount == 1 || data.memberCount == 2)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFamilyDoc(data) {
+      return data.keys().hasAll([
+          'babyName', 'birthDateTime', 'birthWeightGrams', 'gestationalWeeks',
+          'feedingType', 'deliveryType', 'hadEpisiotomyOrTear', 'inviteCode',
+          'createdBy', 'memberUids', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'babyName', 'birthDateTime', 'birthWeightGrams', 'gestationalWeeks',
+          'feedingType', 'deliveryType', 'hadEpisiotomyOrTear', 'inviteCode',
+          'createdBy', 'memberUids', 'lastBreastUsed', 'lastPoopColor',
+          'activeFeedingTimer', 'activeSleepTimer', 'nightMode',
+          'createdAt', 'updatedAt'
+        ])
+        && data.babyName is string && data.babyName.size() >= 1 && data.babyName.size() <= 60
+        && data.birthDateTime is string && data.birthDateTime.size() >= 10 && data.birthDateTime.size() <= 40
+        && data.birthWeightGrams is number && data.birthWeightGrams >= 400 && data.birthWeightGrams <= 7000
+        && data.gestationalWeeks is number && data.gestationalWeeks >= 22 && data.gestationalWeeks <= 44
+        && data.feedingType in ['lactancia_materna', 'mixta', 'formula']
+        && data.deliveryType in ['vaginal', 'vaginal_instrumental', 'cesarea']
+        && data.hadEpisiotomyOrTear is bool
+        && isValidInviteCode(data.inviteCode)
+        && isValidId(data.createdBy)
+        && data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 2
+        && data.memberUids[0] is string && isValidId(data.memberUids[0])
+        && (data.memberUids.size() == 1 || (data.memberUids[1] is string && isValidId(data.memberUids[1])))
+        && (!('lastBreastUsed' in data) || data.lastBreastUsed in ['izquierdo', 'derecho'])
+        && (!('lastPoopColor' in data) || (data.lastPoopColor is string && data.lastPoopColor.size() <= 40))
+        && (!('activeFeedingTimer' in data) || data.activeFeedingTimer == null || data.activeFeedingTimer is map)
+        && (!('activeSleepTimer' in data) || data.activeSleepTimer == null || data.activeSleepTimer is map)
+        && (!('nightMode' in data) || data.nightMode in ['auto', 'oscuro', 'claro'])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFamilyMember(data) {
+      return data.keys().hasAll(['uid', 'role', 'displayName', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'role', 'displayName', 'joinedAt'])
+        && isValidId(data.uid)
+        && isValidRole(data.role)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.joinedAt is timestamp;
+    }
+
+    function isValidCareEvent(data) {
+      return data.keys().hasAll(['type', 'timestampMs', 'authorUid', 'authorRole', 'details', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['type', 'timestampMs', 'endTimestampMs', 'authorUid', 'authorRole', 'details', 'notes', 'createdAt', 'updatedAt'])
+        && data.type in [
+          'feeding', 'bottle', 'pumping', 'diaper', 'sleep', 'bath',
+          'umbilical', 'nails', 'cream', 'temperature', 'weight',
+          'jaundice', 'medication_log', 'note'
+        ]
+        && data.timestampMs is number && data.timestampMs > 0
+        && (!('endTimestampMs' in data) || (data.endTimestampMs is number && data.endTimestampMs >= data.timestampMs))
+        && isValidId(data.authorUid)
+        && isValidRole(data.authorRole)
+        && data.details is map
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMamaCheckin(data) {
+      return data.keys().hasAll(['dateKey', 'timestampMs', 'authorUid', 'authorRole', 'mood', 'bleeding', 'pain', 'isPrivate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['dateKey', 'timestampMs', 'authorUid', 'authorRole', 'mood', 'bleeding', 'pain', 'isPrivate', 'optional', 'redFlags', 'createdAt', 'updatedAt'])
+        && data.dateKey is string && data.dateKey.size() == 10
+        && data.timestampMs is number && data.timestampMs > 0
+        && isValidId(data.authorUid)
+        && isValidRole(data.authorRole)
+        && data.mood is int && data.mood >= 1 && data.mood <= 5
+        && data.bleeding in ['escaso', 'moderado', 'abundante']
+        && data.pain in ['nada', 'leve', 'moderado', 'fuerte']
+        && data.isPrivate is bool
+        && (!('optional' in data) || data.optional is map)
+        && (!('redFlags' in data) || (data.redFlags is list && data.redFlags.size() <= 10 && (data.redFlags.size() == 0 || data.redFlags[0] is string)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMilkStashItem(data) {
+      return data.keys().hasAll(['amountMl', 'storage', 'pumpedAtMs', 'status', 'authorUid', 'authorRole', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['amountMl', 'storage', 'pumpedAtMs', 'status', 'authorUid', 'authorRole', 'notes', 'createdAt', 'updatedAt'])
+        && data.amountMl is number && data.amountMl > 0 && data.amountMl <= 1000
+        && data.storage in ['nevera', 'congelador']
+        && data.pumpedAtMs is number && data.pumpedAtMs > 0
+        && data.status in ['disponible', 'usada', 'descartada']
+        && isValidId(data.authorUid)
+        && isValidRole(data.authorRole)
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 300))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScheduleItem(data) {
+      return data.keys().hasAll(['target', 'kind', 'title', 'enabled', 'authorUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['target', 'kind', 'title', 'timeHHMM', 'dateISO', 'dosage', 'enabled', 'completed', 'lastTakenDateKey', 'authorUid', 'createdAt', 'updatedAt'])
+        && data.target in ['bebe', 'mama']
+        && data.kind in ['medicacion', 'suplemento', 'cita']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && (!('timeHHMM' in data) || (data.timeHHMM is string && data.timeHHMM.size() <= 10))
+        && (!('dateISO' in data) || (data.dateISO is string && data.dateISO.size() <= 30))
+        && (!('dosage' in data) || (data.dosage is string && data.dosage.size() <= 80))
+        && data.enabled is bool
+        && (!('completed' in data) || data.completed is bool)
+        && (!('lastTakenDateKey' in data) || (data.lastTakenDateKey is string && data.lastTakenDateKey.size() <= 16))
+        && isValidId(data.authorUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFamilyAlert(data) {
+      return data.keys().hasAll(['severity', 'target', 'title', 'message', 'resolved', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['severity', 'target', 'title', 'message', 'resolved', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.severity in ['amber', 'red']
+        && data.target in ['bebe', 'mama']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && data.resolved is bool
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. Collection rules
+
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'familyId', 'fcmToken', 'notificationPrefs', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    match /invites/{inviteCode} {
+      allow get: if isVerified() && isValidInviteCode(inviteCode);
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidInviteCode(inviteCode)
+        && isValidInviteDoc(incoming())
+        && incoming().inviteCode == inviteCode
+        && incoming().createdBy == request.auth.uid
+        && incoming().memberCount == 1
+        && incoming().createdAt == request.time;
+      allow update: if isVerified()
+        && isValidInviteCode(inviteCode)
+        && isValidInviteDoc(incoming())
+        && existing().memberCount == 1
+        && incoming().memberCount == 2
+        && incoming().inviteCode == existing().inviteCode
+        && incoming().familyId == existing().familyId
+        && incoming().babyName == existing().babyName
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['memberCount']);
+      allow delete: if isVerified() && isValidInviteCode(inviteCode) && existing().createdBy == request.auth.uid;
+    }
+
+    match /families/{familyId} {
+      allow get: if isVerified() && isValidId(familyId) && (request.auth.uid in existing().memberUids);
+      allow list: if isVerified() && (request.auth.uid in resource.data.memberUids);
+      allow create: if isVerified()
+        && isValidId(familyId)
+        && isValidFamilyDoc(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().memberUids.size() == 1
+        && incoming().memberUids[0] == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(familyId) && isValidFamilyDoc(incoming()) && (
+        (
+          existing().memberUids.size() == 1
+          && !(request.auth.uid in existing().memberUids)
+          && incoming().memberUids.size() == 2
+          && incoming().memberUids[0] == existing().memberUids[0]
+          && incoming().memberUids[1] == request.auth.uid
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().inviteCode == existing().inviteCode
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+          && exists(/databases/$(database)/documents/invites/$(existing().inviteCode))
+        )
+        ||
+        (
+          (request.auth.uid in existing().memberUids)
+          && incoming().memberUids == existing().memberUids
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().inviteCode == existing().inviteCode
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'babyName', 'birthDateTime', 'birthWeightGrams', 'gestationalWeeks',
+            'feedingType', 'deliveryType', 'hadEpisiotomyOrTear',
+            'lastBreastUsed', 'lastPoopColor',
+            'activeFeedingTimer', 'activeSleepTimer', 'nightMode', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isVerified() && isValidId(familyId) && existing().createdBy == request.auth.uid;
+
+      match /members/{memberUid} {
+        allow get: if isVerified() && isValidId(familyId) && isValidId(memberUid) && isFamilyMember(familyId);
+        allow list: if isVerified() && isValidId(familyId) && isFamilyMember(familyId);
+        allow create: if isVerified()
+          && isValidId(familyId)
+          && isValidId(memberUid)
+          && request.auth.uid == memberUid
+          && isValidFamilyMember(incoming())
+          && incoming().uid == request.auth.uid
+          && incoming().joinedAt == request.time
+          && (
+            isFamilyMember(familyId)
+            || (request.auth.uid in getAfter(/databases/$(database)/documents/families/$(familyId)).data.memberUids)
+          );
+        allow update: if isVerified()
+          && isValidId(familyId)
+          && isValidId(memberUid)
+          && request.auth.uid == memberUid
+          && isFamilyMember(familyId)
+          && isValidFamilyMember(incoming())
+          && incoming().uid == existing().uid
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName']);
+        allow delete: if isVerified() && isValidId(familyId) && isValidId(memberUid) && isFamilyMember(familyId);
+      }
+
+      match /events/{eventId} {
+        allow get: if isVerified() && isValidId(familyId) && isValidId(eventId) && isFamilyMember(familyId);
+        allow list: if isVerified() && isValidId(familyId) && isFamilyMember(familyId);
+        allow create: if isVerified()
+          && isValidId(familyId)
+          && isValidId(eventId)
+          && isValidCareEvent(incoming())
+          && incoming().authorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isFamilyMember(familyId);
+        allow update: if isVerified()
+          && isValidId(familyId)
+          && isValidId(eventId)
+          && isValidCareEvent(incoming())
+          && incoming().authorUid == existing().authorUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['type', 'timestampMs', 'endTimestampMs', 'authorRole', 'details', 'notes', 'updatedAt'])
+          && isFamilyMember(familyId);
+        allow delete: if isVerified() && isValidId(familyId) && isValidId(eventId) && isFamilyMember(familyId);
+      }
+
+      match /mamaCheckins/{checkinId} {
+        allow get: if isVerified()
+          && isValidId(familyId)
+          && isValidId(checkinId)
+          && isFamilyMember(familyId)
+          && (!existing().isPrivate || existing().authorUid == request.auth.uid);
+        allow list: if isVerified()
+          && isValidId(familyId)
+          && isFamilyMember(familyId)
+          && (!resource.data.isPrivate || resource.data.authorUid == request.auth.uid);
+        allow create: if isVerified()
+          && isValidId(familyId)
+          && isValidId(checkinId)
+          && isValidMamaCheckin(incoming())
+          && incoming().authorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isFamilyMember(familyId);
+        allow update: if isVerified()
+          && isValidId(familyId)
+          && isValidId(checkinId)
+          && isValidMamaCheckin(incoming())
+          && existing().authorUid == request.auth.uid
+          && incoming().authorUid == existing().authorUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['dateKey', 'timestampMs', 'mood', 'bleeding', 'pain', 'isPrivate', 'optional', 'redFlags', 'updatedAt'])
+          && isFamilyMember(familyId);
+        allow delete: if isVerified() && isValidId(familyId) && isValidId(checkinId) && existing().authorUid == request.auth.uid && isFamilyMember(familyId);
+      }
+
+      match /milkStash/{itemId} {
+        allow get: if isVerified() && isValidId(familyId) && isValidId(itemId) && isFamilyMember(familyId);
+        allow list: if isVerified() && isValidId(familyId) && isFamilyMember(familyId);
+        allow create: if isVerified()
+          && isValidId(familyId)
+          && isValidId(itemId)
+          && isValidMilkStashItem(incoming())
+          && incoming().authorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isFamilyMember(familyId);
+        allow update: if isVerified()
+          && isValidId(familyId)
+          && isValidId(itemId)
+          && isValidMilkStashItem(incoming())
+          && incoming().authorUid == existing().authorUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['amountMl', 'storage', 'pumpedAtMs', 'status', 'notes', 'updatedAt'])
+          && isFamilyMember(familyId);
+        allow delete: if isVerified() && isValidId(familyId) && isValidId(itemId) && isFamilyMember(familyId);
+      }
+
+      match /schedules/{scheduleId} {
+        allow get: if isVerified() && isValidId(familyId) && isValidId(scheduleId) && isFamilyMember(familyId);
+        allow list: if isVerified() && isValidId(familyId) && isFamilyMember(familyId);
+        allow create: if isVerified()
+          && isValidId(familyId)
+          && isValidId(scheduleId)
+          && isValidScheduleItem(incoming())
+          && incoming().authorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isFamilyMember(familyId);
+        allow update: if isVerified()
+          && isValidId(familyId)
+          && isValidId(scheduleId)
+          && isValidScheduleItem(incoming())
+          && incoming().authorUid == existing().authorUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['target', 'kind', 'title', 'timeHHMM', 'dateISO', 'dosage', 'enabled', 'completed', 'lastTakenDateKey', 'updatedAt'])
+          && isFamilyMember(familyId);
+        allow delete: if isVerified() && isValidId(familyId) && isValidId(scheduleId) && isFamilyMember(familyId);
+      }
+
+      match /alerts/{alertId} {
+        allow get: if isVerified() && isValidId(familyId) && isValidId(alertId) && isFamilyMember(familyId);
+        allow list: if isVerified() && isValidId(familyId) && isFamilyMember(familyId);
+        allow create: if isVerified()
+          && isValidId(familyId)
+          && isValidId(alertId)
+          && isValidFamilyAlert(incoming())
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isFamilyMember(familyId);
+        allow update: if isVerified()
+          && isValidId(familyId)
+          && isValidId(alertId)
+          && isValidFamilyAlert(incoming())
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['resolved', 'updatedAt'])
+          && isFamilyMember(familyId);
+        allow delete: if isVerified() && isValidId(familyId) && isValidId(alertId) && isFamilyMember(familyId);
+      }
+    }
+  }
+}

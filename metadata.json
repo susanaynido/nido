@@ -1,0 +1,6 @@
+{
+  "name": "Nido",
+  "description": "Diario compartido para madre y padre de cuidados del recién nacido (0-6 meses) y recuperación posparto.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

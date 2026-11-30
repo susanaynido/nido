@@ -1,0 +1,230 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Perfil privado de usuario (Mamá o Papá) y preferencias de notificaciones.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["mama", "papa"] },
+        "familyId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "fcmToken": { "type": "string", "minLength": 0, "maxLength": 512 },
+        "notificationPrefs": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "InviteDoc": {
+      "title": "InviteDoc",
+      "description": "Código de invitación único para unir al segundo miembro de la pareja a una familia.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "minLength": 6, "maxLength": 12, "pattern": "^[A-Z0-9]+$" },
+        "familyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "babyName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "memberCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviteCode", "familyId", "babyName", "createdBy", "memberCount", "createdAt"]
+    },
+    "FamilyDoc": {
+      "title": "FamilyDoc",
+      "description": "Configuración del bebé, parto, miembros de la pareja (máximo 2) y cronómetros activos compartidos.",
+      "type": "object",
+      "properties": {
+        "babyName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "birthDateTime": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "birthWeightGrams": { "type": "number" },
+        "gestationalWeeks": { "type": "number" },
+        "feedingType": { "type": "string", "enum": ["lactancia_materna", "mixta", "formula"] },
+        "deliveryType": { "type": "string", "enum": ["vaginal", "vaginal_instrumental", "cesarea"] },
+        "hadEpisiotomyOrTear": { "type": "boolean" },
+        "inviteCode": { "type": "string", "minLength": 6, "maxLength": 12, "pattern": "^[A-Z0-9]+$" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "memberUids": { "type": "array" },
+        "lastBreastUsed": { "type": "string", "enum": ["izquierdo", "derecho"] },
+        "lastPoopColor": { "type": "string", "maxLength": 40 },
+        "activeFeedingTimer": { "type": "object" },
+        "activeSleepTimer": { "type": "object" },
+        "nightMode": { "type": "string", "enum": ["auto", "oscuro", "claro"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "babyName",
+        "birthDateTime",
+        "birthWeightGrams",
+        "gestationalWeeks",
+        "feedingType",
+        "deliveryType",
+        "hadEpisiotomyOrTear",
+        "inviteCode",
+        "createdBy",
+        "memberUids",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FamilyMember": {
+      "title": "FamilyMember",
+      "description": "Miembro de la familia (Mamá o Papá).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "role": { "type": "string", "enum": ["mama", "papa"] },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "role", "displayName", "joinedAt"]
+    },
+    "CareEvent": {
+      "title": "CareEvent",
+      "description": "Registro de cuidado del bebé (toma, pañal, sueño, baño, temperatura, peso, extracción, etc.).",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "feeding",
+            "bottle",
+            "pumping",
+            "diaper",
+            "sleep",
+            "bath",
+            "umbilical",
+            "nails",
+            "cream",
+            "temperature",
+            "weight",
+            "jaundice",
+            "medication_log",
+            "note"
+          ]
+        },
+        "timestampMs": { "type": "number" },
+        "endTimestampMs": { "type": "number" },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorRole": { "type": "string", "enum": ["mama", "papa"] },
+        "details": { "type": "object" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "timestampMs", "authorUid", "authorRole", "details", "createdAt", "updatedAt"]
+    },
+    "MamaCheckin": {
+      "title": "MamaCheckin",
+      "description": "Check-in diario de salud física y emocional de la madre tras el parto.",
+      "type": "object",
+      "properties": {
+        "dateKey": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "timestampMs": { "type": "number" },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorRole": { "type": "string", "enum": ["mama", "papa"] },
+        "mood": { "type": "number" },
+        "bleeding": { "type": "string", "enum": ["escaso", "moderado", "abundante"] },
+        "pain": { "type": "string", "enum": ["nada", "leve", "moderado", "fuerte"] },
+        "isPrivate": { "type": "boolean" },
+        "optional": { "type": "object" },
+        "redFlags": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["dateKey", "timestampMs", "authorUid", "authorRole", "mood", "bleeding", "pain", "isPrivate", "createdAt", "updatedAt"]
+    },
+    "MilkStashItem": {
+      "title": "MilkStashItem",
+      "description": "Reserva de leche materna extraída en nevera o congelador.",
+      "type": "object",
+      "properties": {
+        "amountMl": { "type": "number" },
+        "storage": { "type": "string", "enum": ["nevera", "congelador"] },
+        "pumpedAtMs": { "type": "number" },
+        "status": { "type": "string", "enum": ["disponible", "usada", "descartada"] },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorRole": { "type": "string", "enum": ["mama", "papa"] },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["amountMl", "storage", "pumpedAtMs", "status", "authorUid", "authorRole", "createdAt", "updatedAt"]
+    },
+    "ScheduleItem": {
+      "title": "ScheduleItem",
+      "description": "Medicación, suplemento o cita médica programada.",
+      "type": "object",
+      "properties": {
+        "target": { "type": "string", "enum": ["bebe", "mama"] },
+        "kind": { "type": "string", "enum": ["medicacion", "suplemento", "cita"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "timeHHMM": { "type": "string", "maxLength": 10 },
+        "dateISO": { "type": "string", "maxLength": 30 },
+        "dosage": { "type": "string", "maxLength": 80 },
+        "enabled": { "type": "boolean" },
+        "completed": { "type": "boolean" },
+        "lastTakenDateKey": { "type": "string", "maxLength": 16 },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["target", "kind", "title", "enabled", "authorUid", "createdAt", "updatedAt"]
+    },
+    "FamilyAlert": {
+      "title": "FamilyAlert",
+      "description": "Aviso o alerta roja compartida entre ambos padres.",
+      "type": "object",
+      "properties": {
+        "severity": { "type": "string", "enum": ["amber", "red"] },
+        "target": { "type": "string", "enum": ["bebe", "mama"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "resolved": { "type": "boolean" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["severity", "target", "title", "message", "resolved", "createdByUid", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Perfil privado de cada progenitor y sus preferencias locales de recordatorios."
+    },
+    "/invites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/InviteDoc" },
+      "description": "Documento de invitación por código para que la pareja se una a la familia."
+    },
+    "/families/{familyId}": {
+      "schema": { "$ref": "#/entities/FamilyDoc" },
+      "description": "Datos del bebé, configuración inicial, miembros (máx. 2) y cronómetros compartidos."
+    },
+    "/families/{familyId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/FamilyMember" },
+      "description": "Miembros de la familia (Mamá / Papá)."
+    },
+    "/families/{familyId}/events/{eventId}": {
+      "schema": { "$ref": "#/entities/CareEvent" },
+      "description": "Eventos cronológicos de cuidado del bebé."
+    },
+    "/families/{familyId}/mamaCheckins/{checkinId}": {
+      "schema": { "$ref": "#/entities/MamaCheckin" },
+      "description": "Registros diarios de recuperación y salud mental de la madre."
+    },
+    "/families/{familyId}/milkStash/{itemId}": {
+      "schema": { "$ref": "#/entities/MilkStashItem" },
+      "description": "Banco de leche extraída en nevera o congelador."
+    },
+    "/families/{familyId}/schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/ScheduleItem" },
+      "description": "Suplementos, medicación y citas médicas."
+    },
+    "/families/{familyId}/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/FamilyAlert" },
+      "description": "Alertas clínicas compartidas entre ambos móviles."
+    }
+  }
+}

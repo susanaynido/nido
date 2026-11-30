@@ -1,0 +1,200 @@
+import React, { useState } from 'react';
+import {
+  Clock,
+  Heart,
+  HelpCircle,
+  Home,
+  Settings,
+  Stethoscope,
+} from 'lucide-react';
+import { NidoProvider, useNido } from '@/src/contexts/NidoContext';
+import { ErrorBoundary } from '@/src/components/ErrorBoundary';
+import { AuthScreen } from '@/src/components/AuthScreen';
+import { OnboardingScreen } from '@/src/components/OnboardingScreen';
+import { HoyView } from '@/src/components/HoyView';
+import { HistorialView } from '@/src/components/HistorialView';
+import { MamaView } from '@/src/components/MamaView';
+import { SaludView } from '@/src/components/SaludView';
+import { EventEditModal } from '@/src/components/EventEditModal';
+import { SettingsAndInstallModal } from '@/src/components/SettingsAndInstallModal';
+import {
+  InstallGuideModal,
+  OfflineIndicator,
+  PWAInstallButton,
+} from '@/src/components/PWAInstallBanner';
+
+type MainTab = 'hoy' | 'historial' | 'mama' | 'salud';
+
+const NidoShell: React.FC = () => {
+  const {
+    authReady,
+    user,
+    family,
+    familyLoading,
+    dayOfLife,
+    toast,
+    undoToastEvent,
+    setEditingEvent,
+    events,
+    dismissToast,
+  } = useNido();
+
+  const [tab, setTab] = useState<MainTab>('hoy');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+
+  // Loading / custom splash screen
+  if (!authReady || (user && user.emailVerified && familyLoading)) {
+    return (
+      <div className="min-h-dvh flex flex-col items-center justify-center bg-[var(--nido-bg)] text-[var(--nido-text)] gap-4 p-6">
+        <img src={`${import.meta.env.BASE_URL}icon.svg`} alt="Nido" className="w-16 h-16 rounded-2xl shadow-sm" />
+        <div className="text-center space-y-1">
+          <h1 className="font-serif-nido text-2xl font-semibold">Nido</h1>
+          <p className="text-xs text-[var(--nido-text-muted)]">Cargando vuestro diario...</p>
+        </div>
+      </div>
+    );
+  }
+
+  // Unauthenticated or unverified email -> Auth Screen
+  if (!user || !user.emailVerified) {
+    return <AuthScreen />;
+  }
+
+  // Authenticated but no family configured yet -> Onboarding
+  if (!family) {
+    return <OnboardingScreen />;
+  }
+
+  const handleOpenToastDetails = () => {
+    if (!toast) return;
+    const found = events.find((e) => e.id === toast.eventId);
+    dismissToast();
+    if (found) setEditingEvent(found);
+  };
+
+  return (
+    <div className="min-h-dvh bg-[var(--nido-bg)] text-[var(--nido-text)] flex flex-col">
+      <OfflineIndicator />
+
+      {/* Compact Top Bar */}
+      <header className="sticky top-0 z-30 bg-[var(--nido-bg)]/90 backdrop-blur-md border-b border-[var(--nido-border)] pt-safe">
+        <div className="max-w-4xl mx-auto px-4 h-14 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src={`${import.meta.env.BASE_URL}icon.svg`}
+              alt="Nido"
+              className="w-8 h-8 rounded-xl shrink-0"
+              referrerPolicy="no-referrer"
+            />
+            <h1 className="font-serif-nido text-lg sm:text-xl font-semibold truncate">
+              {family.babyName} · Día {dayOfLife} de vida
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <div className="hidden sm:block">
+              <PWAInstallButton compact />
+            </div>
+            <button
+              type="button"
+              onClick={() => setHelpOpen(true)}
+              aria-label="Ayuda para instalar en el móvil"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[var(--nido-text-muted)] hover:bg-[var(--nido-surface-muted)]"
+            >
+              <HelpCircle className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              aria-label="Ajustes y pareja"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[var(--nido-text-muted)] hover:bg-[var(--nido-surface-muted)]"
+            >
+              <Settings className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 w-full max-w-4xl mx-auto px-4 pt-4 pb-24">
+        {tab === 'hoy' && <HoyView onGoToTab={(t) => setTab(t)} />}
+        {tab === 'historial' && <HistorialView />}
+        {tab === 'mama' && <MamaView />}
+        {tab === 'salud' && <SaludView />}
+      </main>
+
+      {/* 5-Second Undo & Add Details Toast */}
+      {toast && (
+        <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-md rounded-2xl bg-[#1F2922] dark:bg-[#2A352E] text-[#F6F3EB] px-4 py-3 shadow-xl border border-white/10 flex items-center justify-between gap-2 text-xs sm:text-sm">
+          <span className="font-semibold truncate">{toast.label}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={undoToastEvent}
+              className="min-h-[36px] px-2.5 rounded-xl bg-white/10 font-semibold hover:bg-white/20"
+            >
+              Deshacer
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenToastDetails}
+              className="min-h-[36px] px-2.5 rounded-xl bg-[var(--nido-sage)] text-white font-semibold"
+            >
+              Añadir detalles
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Fixed Bottom Tab Bar */}
+      <nav
+        aria-label="Navegación principal"
+        className="fixed bottom-0 left-0 right-0 z-30 bg-[var(--nido-surface)]/95 backdrop-blur-md border-t border-[var(--nido-border)] pb-safe"
+      >
+        <div className="max-w-4xl mx-auto grid grid-cols-4 h-16">
+          {(
+            [
+              { id: 'hoy', label: 'Hoy', icon: Home },
+              { id: 'historial', label: 'Historial', icon: Clock },
+              { id: 'mama', label: 'Mamá', icon: Heart },
+              { id: 'salud', label: 'Salud', icon: Stethoscope },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] transition-colors ${
+                  active
+                    ? 'text-[var(--nido-sage-strong)] font-semibold'
+                    : 'text-[var(--nido-text-muted)] font-medium'
+                }`}
+              >
+                <Icon className={`w-5 h-5 ${active ? 'stroke-[2.4]' : 'stroke-[1.8]'}`} />
+                <span className="text-[11px] tracking-tight">{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      <EventEditModal />
+      <SettingsAndInstallModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <InstallGuideModal open={helpOpen} onClose={() => setHelpOpen(false)} />
+    </div>
+  );
+};
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <NidoProvider>
+        <NidoShell />
+      </NidoProvider>
+    </ErrorBoundary>
+  );
+}

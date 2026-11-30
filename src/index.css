@@ -1,0 +1,65 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --nido-bg: #F6F3EB;
+    --nido-surface: #FFFDF8;
+    --nido-surface-muted: #EDE8DC;
+    --nido-border: #DFD8C8;
+    --nido-text: #1F2922;
+    --nido-text-muted: #5A665D;
+    --nido-sage: #4E7259;
+    --nido-sage-strong: #3E5D47;
+    --nido-sage-soft: #E5EEE7;
+  }
+
+  .dark {
+    --nido-bg: #111512;
+    --nido-surface: #1A201C;
+    --nido-surface-muted: #222924;
+    --nido-border: #2C362F;
+    --nido-text: #E2DED4;
+    --nido-text-muted: #9BA59E;
+    --nido-sage: #7BA187;
+    --nido-sage-strong: #8EB49A;
+    --nido-sage-soft: #202D24;
+  }
+
+  html {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: var(--nido-bg);
+    color: var(--nido-text);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: var(--nido-bg);
+    color: var(--nido-text);
+    min-height: 100dvh;
+    overscroll-behavior-y: contain;
+  }
+}
+
+.font-serif-nido {
+  font-family: 'Lora', Georgia, serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: max(0.75rem, env(safe-area-inset-top));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
