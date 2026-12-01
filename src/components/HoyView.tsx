@@ -1,15 +1,20 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
   ArrowLeftRight,
   Baby,
   Bath,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Droplets,
+  MessageCircleQuestion,
   Moon,
   Phone,
+  Pill,
   Plus,
   ShieldAlert,
   Square,
@@ -21,15 +26,24 @@ import {
 import { useNido } from '@/src/contexts/NidoContext';
 import { useHistoryBack } from '@/src/hooks/useHistoryBack';
 import {
+  describeCareEventText,
   formatDurationCompact,
   formatHHMM,
+  formatTimeAgo,
   formatTimerClock,
+  getMedicationLastDose,
   getSuggestedFeedingText,
+  type MedicationLastDoseInfo,
   SLEEP_CUES,
   SLEEP_WINDOWS_TABLE,
   toDatetimeLocalValue,
 } from '@/src/lib/clinical';
-import { POOP_COLORS, type BreastSide, type PoopColorId } from '@/src/types/nido';
+import {
+  POOP_COLORS,
+  type BreastSide,
+  type PoopColorId,
+  type ScheduleItem,
+} from '@/src/types/nido';
 
 type ActiveSheet =
   | null
@@ -45,6 +59,8 @@ type ActiveSheet =
   | 'weight'
   | 'cord'
   | 'note'
+  | 'pediatric_question'
+  | 'med_dose'
   | 'diaper_ref';
 
 export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = ({
@@ -54,6 +70,10 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
     family,
     summary24h,
     sleepWindow,
+    handoffSummary,
+    acknowledgeHandoff,
+    growthSpurt,
+    dismissGrowthSpurt,
     dayOfLife,
     nowMs,
     alerts,
@@ -68,7 +88,10 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
     stopSleepTimer,
     cancelSleepTimer,
     logQuickEvent,
+    logMedicationDose,
     addMilkStash,
+    addPediatricQuestion,
+    schedules,
     setEditingEvent,
     events,
   } = useNido();
@@ -80,6 +103,17 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
   );
   const [poopKindPending, setPoopKindPending] = useState<'caca' | 'ambos' | null>(null);
 
+  // Handoff expand & horizontal swipe to dismiss
+  const [handoffExpanded, setHandoffExpanded] = useState(false);
+  const handoffTouchRef = useRef<{ x: number; y: number } | null>(null);
+
+  // Double-dose guard confirmation state
+  const [pendingEarlyMed, setPendingEarlyMed] = useState<{
+    med: ScheduleItem;
+    lastDose: MedicationLastDoseInfo;
+  } | null>(null);
+  useHistoryBack(pendingEarlyMed !== null, () => setPendingEarlyMed(null));
+
   // Past feeding state
   const [pastFeedSide, setPastFeedSide] = useState<BreastSide>('izquierdo');
   const [pastFeedWhen, setPastFeedWhen] = useState(() => toDatetimeLocalValue(Date.now()));
@@ -90,7 +124,7 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
   );
   const [pastSleepEnd, setPastSleepEnd] = useState(() => toDatetimeLocalValue(Date.now()));
 
-  // Bottle / Pumping / Temp / Weight / Cord / Note
+  // Bottle / Pumping / Temp / Weight / Cord / Note / Pediatric Question
   const [bottleKind, setBottleKind] = useState<'extraida' | 'formula'>('extraida');
   const [bottleMl, setBottleMl] = useState('60');
   const [pumpSide, setPumpSide] = useState<'ambos' | 'izquierdo' | 'derecho'>('ambos');
@@ -102,6 +136,7 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
   );
   const [cordInfection, setCordInfection] = useState(false);
   const [noteText, setNoteText] = useState('');
+  const [questionText, setQuestionText] = useState('');
 
   if (!family || !summary24h) return null;
 
@@ -205,8 +240,130 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
     );
   };
 
+  // Active medications (only shown as a discreet 1-line strip on Hoy if at least one medication is active)
+  const activeMedications = schedules.filter((s) => s.kind === 'medicacion' && s.enabled);
+  const primaryActiveMed =
+    activeMedications.find((s) => s.target === 'bebe') ?? activeMedications[0] ?? null;
+  const primaryMedLastDose = primaryActiveMed
+    ? getMedicationLastDose(events, primaryActiveMed.id, primaryActiveMed.title)
+    : null;
+  const activeMedsAndSupps = schedules.filter(
+    (s) => (s.kind === 'medicacion' || s.kind === 'suplemento') && s.enabled
+  );
+
+  const handleAttemptMedicationDose = async (med: ScheduleItem) => {
+    const lastDose = getMedicationLastDose(events, med.id, med.title);
+    if (
+      med.intervalHours &&
+      med.intervalHours > 0 &&
+      lastDose &&
+      nowMs - lastDose.timestampMs < med.intervalHours * 3600_000
+    ) {
+      setPendingEarlyMed({ med, lastDose });
+      return;
+    }
+    await logMedicationDose(med);
+  };
+
   return (
     <div className="space-y-4 pb-6">
+      {/* AUTOMATIC MODO RELEVO HANDOFF CARD */}
+      {handoffSummary && (
+        <div
+          onTouchStart={(e) => {
+            const touch = e.touches[0];
+            if (touch) handoffTouchRef.current = { x: touch.clientX, y: touch.clientY };
+          }}
+          onTouchEnd={(e) => {
+            const start = handoffTouchRef.current;
+            handoffTouchRef.current = null;
+            const touch = e.changedTouches[0];
+            if (!start || !touch) return;
+            const dx = touch.clientX - start.x;
+            const dy = touch.clientY - start.y;
+            if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+              void acknowledgeHandoff();
+            }
+          }}
+          className="rounded-3xl bg-[var(--nido-surface)] border border-[var(--nido-sage)]/40 p-4 space-y-2.5 shadow-xs"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setHandoffExpanded((prev) => !prev)}
+              className="flex-1 text-left space-y-1.5 min-w-0"
+            >
+              <div className="flex items-center gap-1.5 text-sm font-semibold text-[var(--nido-sage-strong)]">
+                <span>🌙 Mientras no estabas (desde las {handoffSummary.sinceHHMM})</span>
+                {handoffSummary.chronologicalItems.length > 0 &&
+                  (handoffExpanded ? (
+                    <ChevronUp className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 shrink-0" />
+                  ))}
+              </div>
+              <div className="space-y-1">
+                {handoffSummary.lines.map((line, idx) => (
+                  <p key={idx} className="text-xs text-[var(--nido-text)] leading-snug">
+                    <span className="mr-1.5" aria-hidden="true">
+                      {line.icon}
+                    </span>
+                    <span>{line.text}</span>
+                  </p>
+                ))}
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void acknowledgeHandoff();
+              }}
+              className="min-h-[40px] px-3 rounded-xl bg-[var(--nido-sage-soft)] text-[var(--nido-sage-strong)] text-xs font-semibold flex items-center gap-1 shrink-0 active:scale-[0.97]"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>Entendido</span>
+            </button>
+          </div>
+
+          {handoffSummary.alertBanner && (
+            <div
+              className={`rounded-2xl px-3 py-2 text-xs font-semibold flex items-start gap-2 ${
+                handoffSummary.alertBanner.severity === 'red'
+                  ? 'bg-red-500/12 border border-red-500/40 text-red-800 dark:text-red-200'
+                  : 'bg-amber-500/12 border border-amber-500/40 text-amber-900 dark:text-amber-200'
+              }`}
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                {handoffSummary.alertBanner.title}: {handoffSummary.alertBanner.message}
+              </span>
+            </div>
+          )}
+
+          {handoffExpanded && handoffSummary.chronologicalItems.length > 0 && (
+            <div className="pt-2 border-t border-[var(--nido-border)] space-y-1.5">
+              {handoffSummary.chronologicalItems.map((item) => (
+                <div key={item.id} className="flex items-start justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <span className="font-semibold tabular-nums text-[var(--nido-text-muted)] mr-1.5">
+                      {item.timeHHMM}
+                    </span>
+                    <span>{item.text}</span>
+                    {item.notes && (
+                      <span className="text-[var(--nido-text-muted)]"> · {item.notes}</span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-[var(--nido-text-muted)] shrink-0">
+                    {item.roleLabel}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Shared Family Critical Alerts & Emergency Banners */}
       {(unresolvedAlerts.length > 0 || summary24h.clinicalNotices.length > 0) && (
         <div className="space-y-2.5">
@@ -375,8 +532,8 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
         </div>
       )}
 
-      {/* Prominent Single-Line Status + Discreet Awake Window */}
-      {(!activeFeed || (!activeSleep && sleepWindow?.isAwake)) && (
+      {/* Prominent Single-Line Status + Discreet Awake Window + Active Medication Line */}
+      {(!activeFeed || (!activeSleep && sleepWindow?.isAwake) || primaryActiveMed !== null) && (
         <div className="rounded-2xl bg-[var(--nido-surface)] border border-[var(--nido-border)] px-4 py-3.5 space-y-1.5">
           {!activeFeed && <p className="text-base font-semibold leading-snug">{statusLine}</p>}
           {!activeSleep && sleepWindow?.isAwake && (
@@ -397,6 +554,31 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
                   ? ' · Puede empezar a tener sueño: fíjate en sus señales'
                   : ''}
               </p>
+            </button>
+          )}
+          {primaryActiveMed && (
+            <button
+              type="button"
+              onClick={() => {
+                if (activeMedications.length > 1) {
+                  setSheet('med_dose');
+                } else {
+                  void handleAttemptMedicationDose(primaryActiveMed);
+                }
+              }}
+              className="w-full text-left flex items-center justify-between gap-2 pt-0.5 text-xs text-[var(--nido-text-muted)]"
+            >
+              <span className="truncate">
+                💊 <strong className="text-[var(--nido-text)]">{primaryActiveMed.title}</strong>:{' '}
+                {primaryMedLastDose
+                  ? `${formatTimeAgo(primaryMedLastDose.timestampMs, nowMs)} (${
+                      primaryMedLastDose.authorRole === 'mama' ? 'Mamá' : 'Papá'
+                    })`
+                  : 'sin dosis registrada'}
+              </span>
+              <span className="font-semibold text-[var(--nido-sage-strong)] shrink-0">
+                {activeMedications.length > 1 ? 'Registrar' : '+ Dosis'}
+              </span>
             </button>
           )}
         </div>
@@ -433,6 +615,21 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
               : ''}
           </p>
           {trafficBadge(summary24h.feedStatus, summary24h.feedStatusLabel)}
+          {growthSpurt && (
+            <div className="mt-2 rounded-2xl bg-amber-500/10 border border-amber-500/30 p-2.5 flex items-start justify-between gap-2 text-[11px] text-amber-900 dark:text-amber-100 leading-relaxed">
+              <span>
+                Puede ser un pico de crecimiento (frecuentes hacia los 7-10 días, 3 semanas y 6 semanas). Es normal que pida más; ofrece el pecho a demanda. Si además moja menos pañales o lo ves decaído, consulta.
+              </span>
+              <button
+                type="button"
+                onClick={dismissGrowthSpurt}
+                aria-label="Ocultar nota de pico de crecimiento"
+                className="min-h-[28px] min-w-[28px] flex items-center justify-center rounded-lg text-amber-800 dark:text-amber-200 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
 
         <button
@@ -1096,6 +1293,35 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
             >
               📝 Nota rápida
             </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setQuestionText('');
+                setSheet('pediatric_question');
+              }}
+              className="min-h-[58px] rounded-2xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-3 flex items-center gap-2.5 text-left"
+            >
+              <MessageCircleQuestion className="w-5 h-5 text-[var(--nido-sage)] shrink-0" />
+              <div>
+                <p className="text-sm font-semibold">Pregunta pediatra</p>
+                <p className="text-[11px] text-[var(--nido-text-muted)]">Anotar duda</p>
+              </div>
+            </button>
+
+            {activeMedsAndSupps.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setSheet('med_dose')}
+                className="min-h-[58px] rounded-2xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-3 flex items-center gap-2.5 text-left"
+              >
+                <Pill className="w-5 h-5 text-[var(--nido-sage)] shrink-0" />
+                <div>
+                  <p className="text-sm font-semibold">Medicación</p>
+                  <p className="text-[11px] text-[var(--nido-text-muted)]">Registrar dosis</p>
+                </div>
+              </button>
+            )}
           </div>
           <p className="text-xs text-[var(--nido-text-muted)] mt-3 leading-relaxed">
             Consejo baño: cada 1 o 2 días, agua a 35-37 °C, 3-5 minutos y nunca dejar al bebé solo.
@@ -1426,6 +1652,130 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
           </form>
         </BottomSheet>
       )}
+      {/* SHEET: PEDIATRIC QUESTION (2 TAPS FROM MÁS) */}
+      {sheet === 'pediatric_question' && (
+        <BottomSheet title="Pregunta para el pediatra" onClose={() => setSheet(null)}>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!questionText.trim()) return;
+              const q = questionText.trim();
+              setQuestionText('');
+              setSheet(null);
+              await addPediatricQuestion(q);
+            }}
+            className="space-y-3"
+          >
+            <textarea
+              rows={3}
+              maxLength={400}
+              required
+              autoFocus
+              value={questionText}
+              onChange={(e) => setQuestionText(e.target.value)}
+              placeholder="Ej. ¿Es normal que regurgite un poco tras la toma nocturna?"
+              className="w-full rounded-2xl bg-[var(--nido-bg)] border border-[var(--nido-border)] p-3.5 text-sm"
+            />
+            <button
+              type="submit"
+              className="w-full min-h-[52px] rounded-2xl bg-[var(--nido-sage)] text-white font-semibold"
+            >
+              Guardar en lista de Salud
+            </button>
+          </form>
+        </BottomSheet>
+      )}
+
+      {/* SHEET: MEDICATION / SUPPLEMENT DOSE LOGGING */}
+      {sheet === 'med_dose' && (
+        <BottomSheet title="Registrar medicación o suplemento" onClose={() => setSheet(null)}>
+          <div className="space-y-2.5">
+            {activeMedsAndSupps.length === 0 ? (
+              <p className="text-xs text-[var(--nido-text-muted)]">
+                No hay medicaciones o suplementos activos. Añádelos en Salud o Mamá.
+              </p>
+            ) : (
+              activeMedsAndSupps.map((m) => {
+                const dose = getMedicationLastDose(events, m.id, m.title);
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={async () => {
+                      setSheet(null);
+                      await handleAttemptMedicationDose(m);
+                    }}
+                    className="w-full rounded-2xl bg-[var(--nido-bg)] border border-[var(--nido-border)] p-3.5 flex items-center justify-between gap-3 text-left"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold truncate">
+                        {m.title}
+                        {m.dosage ? ` · ${m.dosage}` : ''}
+                      </p>
+                      <p className="text-xs text-[var(--nido-text-muted)] mt-0.5">
+                        {dose
+                          ? `Última dosis: ${formatTimeAgo(dose.timestampMs, nowMs)} (${
+                              dose.authorRole === 'mama' ? 'Mamá' : 'Papá'
+                            })`
+                          : 'Sin dosis registradas todavía'}
+                      </p>
+                    </div>
+                    <span className="px-3 py-1.5 rounded-xl bg-[var(--nido-sage)] text-white text-xs font-semibold shrink-0">
+                      Registrar
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </BottomSheet>
+      )}
+
+      {/* SHEET: DOUBLE-DOSE WARNING CONFIRMATION */}
+      {pendingEarlyMed && (
+        <BottomSheet
+          title="Posible doble dosis"
+          onClose={() => setPendingEarlyMed(null)}
+        >
+          <div className="space-y-4">
+            <div className="rounded-2xl bg-amber-500/12 border border-amber-500/40 p-4 space-y-1.5 text-sm text-amber-950 dark:text-amber-100">
+              <div className="flex items-center gap-2 font-bold">
+                <AlertTriangle className="w-5 h-5 shrink-0 text-amber-600 dark:text-amber-300" />
+                <span>Aún no han pasado {pendingEarlyMed.med.intervalHours} h</span>
+              </div>
+              <p className="text-xs leading-relaxed">
+                Última dosis de <strong>{pendingEarlyMed.med.title}</strong>:{' '}
+                <strong>{formatTimeAgo(pendingEarlyMed.lastDose.timestampMs, nowMs)}</strong> (a las{' '}
+                {formatHHMM(pendingEarlyMed.lastDose.timestampMs)}) · la dio{' '}
+                <strong>
+                  {pendingEarlyMed.lastDose.authorRole === 'mama' ? 'Mamá' : 'Papá'}
+                </strong>
+                .
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setPendingEarlyMed(null)}
+                className="min-h-[50px] rounded-2xl bg-[var(--nido-surface-muted)] font-semibold text-sm"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const target = pendingEarlyMed.med;
+                  setPendingEarlyMed(null);
+                  await logMedicationDose(target);
+                }}
+                className="min-h-[50px] rounded-2xl bg-amber-600 text-white font-semibold text-sm"
+              >
+                Sí, registrar dosis
+              </button>
+            </div>
+          </div>
+        </BottomSheet>
+      )}
     </div>
   );
 };
@@ -1435,47 +1785,7 @@ export function describeEventShort(ev: {
   details: Record<string, unknown>;
   notes?: string;
 }): string {
-  switch (ev.type) {
-    case 'feeding': {
-      const mins = Math.max(1, Math.round(Number(ev.details.durationSeconds ?? 0) / 60));
-      const side = ev.details.endedSide === 'izquierdo' ? 'izq.' : 'der.';
-      return `🤱 Pecho (${mins} min · fin ${side})`;
-    }
-    case 'bottle':
-      return `🍼 Biberón ${ev.details.amountMl ?? ''} ml (${
-        ev.details.bottleKind === 'formula' ? 'fórmula' : 'leche materna'
-      })`;
-    case 'pumping':
-      return `💧 Extracción ${ev.details.amountMl ?? ''} ml`;
-    case 'diaper': {
-      const k = ev.details.kind;
-      if (k === 'pis') return '💧 Pañal pis';
-      if (k === 'ambos') return `💧💩 Pis y caca (${ev.details.poopColor ?? ''})`;
-      return `💩 Caca (${ev.details.poopColor ?? ''})`;
-    }
-    case 'sleep': {
-      const secs = Number(ev.details.durationSeconds ?? 0);
-      return `😴 Sueño (${formatDurationCompact(secs)})`;
-    }
-    case 'bath':
-      return '🛁 Baño';
-    case 'umbilical':
-      return ev.details.fallen ? '👶 Cordón caído' : '👶 Revisión cordón';
-    case 'nails':
-      return '✂️ Uñas cortadas';
-    case 'cream':
-      return '🧴 Crema del pañal';
-    case 'temperature':
-      return `🌡️ Temperatura ${ev.details.tempC} °C`;
-    case 'weight':
-      return `⚖️ Peso ${ev.details.weightGrams} g`;
-    case 'jaundice':
-      return '🟡 Piel/ojos amarillos';
-    case 'note':
-      return `📝 ${ev.notes || ev.details.text || 'Nota'}`;
-    default:
-      return 'Registro';
-  }
+  return describeCareEventText(ev);
 }
 
 const BottomSheet: React.FC<{

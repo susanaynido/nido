@@ -35,12 +35,17 @@ import {
   requestFcmTokenIfAvailable,
 } from '@/src/lib/firebase';
 import {
+  buildMadridHealthCalendar,
   compute24hSummary,
+  computeGrowthSpurtStatus,
+  computeHandoffSummary,
   computeSleepWindowStatus,
   formatDurationCompact,
   getDayOfLife,
   getMadridDateKey,
   getMadridHour,
+  type GrowthSpurtStatus,
+  type HandoffSummary,
   type SleepWindowStatus,
   type Summary24h,
 } from '@/src/lib/clinical';
@@ -66,8 +71,11 @@ import {
   type NightModePref,
   type NotificationPrefs,
   type ParentRole,
+  type PediatricQuestion,
+  type PediatricVisit,
   type PoopColorId,
   type ScheduleItem,
+  type UsefulPhones,
   type UserProfile,
 } from '@/src/types/nido';
 
@@ -110,8 +118,14 @@ interface NidoContextValue {
   schedules: ScheduleItem[];
   alerts: FamilyAlert[];
   medicalReports: MedicalReport[];
+  pediatricQuestions: PediatricQuestion[];
+  pediatricVisits: PediatricVisit[];
   summary24h: Summary24h | null;
   sleepWindow: SleepWindowStatus | null;
+  handoffSummary: HandoffSummary | null;
+  acknowledgeHandoff: () => Promise<void>;
+  growthSpurt: GrowthSpurtStatus | null;
+  dismissGrowthSpurt: () => void;
   dayOfLife: number;
   isDark: boolean;
   nowMs: number;
@@ -128,6 +142,7 @@ interface NidoContextValue {
   createFamily: (input: CreateFamilyInput) => Promise<void>;
   joinFamily: (inviteCode: string, role: ParentRole, displayName: string) => Promise<void>;
   updateFamilyConfig: (patch: Partial<FamilyDoc>) => Promise<void>;
+  updateUsefulPhones: (phones: UsefulPhones) => Promise<void>;
   updateNightMode: (mode: NightModePref) => Promise<void>;
   updateNotificationPrefs: (prefs: NotificationPrefs) => Promise<void>;
   enablePushNotifications: () => Promise<{ granted: boolean; reason?: string }>;
@@ -169,6 +184,9 @@ interface NidoContextValue {
   addSchedule: (
     item: Omit<ScheduleItem, 'id' | 'authorUid' | 'createdAt' | 'updatedAt'>
   ) => Promise<void>;
+  updateSchedule: (id: string, patch: Partial<ScheduleItem>) => Promise<void>;
+  logMedicationDose: (schedule: ScheduleItem, timestampMs?: number) => Promise<void>;
+  seedMadridHealthCalendar: () => Promise<{ addedCount: number }>;
   toggleScheduleTakenToday: (item: ScheduleItem) => Promise<void>;
   toggleScheduleCompleted: (item: ScheduleItem) => Promise<void>;
   deleteSchedule: (id: string) => Promise<void>;
@@ -179,6 +197,18 @@ interface NidoContextValue {
     message: string
   ) => Promise<void>;
   resolveAlert: (id: string) => Promise<void>;
+
+  // Pediatric Visits & Questions
+  addPediatricQuestion: (text: string) => Promise<void>;
+  togglePediatricQuestionAnswered: (q: PediatricQuestion) => Promise<void>;
+  deletePediatricQuestion: (id: string) => Promise<void>;
+  savePediatricVisit: (input: {
+    visitAtMs?: number;
+    weightGrams?: number;
+    heightCm?: number;
+    notes?: string;
+  }) => Promise<void>;
+  deletePediatricVisit: (id: string) => Promise<void>;
 
   // Medical Reports
   addMedicalReport: (input: {
@@ -229,12 +259,17 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
   const [alerts, setAlerts] = useState<FamilyAlert[]>([]);
   const [medicalReports, setMedicalReports] = useState<MedicalReport[]>([]);
+  const [pediatricQuestions, setPediatricQuestions] = useState<PediatricQuestion[]>([]);
+  const [pediatricVisits, setPediatricVisits] = useState<PediatricVisit[]>([]);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [toast, setToast] = useState<UndoToastState | null>(null);
   const [editingEvent, setEditingEvent] = useState<CareEvent | null>(null);
   const [dismissedReminderIds, setDismissedReminderIds] = useState<string[]>([]);
+  const [handoffAnchorMs, setHandoffAnchorMs] = useState<number | null>(null);
+  const [dismissedSpurtKey, setDismissedSpurtKey] = useState<string | null>(null);
   const lastNotifiedRef = useRef<Record<string, number>>({});
+  const hasPendingHandoffRef = useRef(false);
 
   // Live 1-second clock for running timers & status text
   useEffect(() => {
@@ -288,6 +323,9 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setSchedules([]);
         setAlerts([]);
         setMedicalReports([]);
+        setPediatricQuestions([]);
+        setPediatricVisits([]);
+        setHandoffAnchorMs(null);
         setFamilyLoading(false);
       }
     });
@@ -443,6 +481,38 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/medicalReports`)
     );
 
+    const unsubPediatricQuestions = onSnapshot(
+      collection(db, 'families', activeFamilyId, 'pediatricQuestions'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PediatricQuestion, 'id'>),
+        }));
+        list.sort((a, b) => Number(a.answered) - Number(b.answered) || b.id.localeCompare(a.id));
+        setPediatricQuestions(list);
+      },
+      (err) =>
+        handleFirestoreError(
+          err,
+          OperationType.LIST,
+          `families/${activeFamilyId}/pediatricQuestions`
+        )
+    );
+
+    const unsubPediatricVisits = onSnapshot(
+      collection(db, 'families', activeFamilyId, 'pediatricVisits'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PediatricVisit, 'id'>),
+        }));
+        list.sort((a, b) => b.visitAtMs - a.visitAtMs);
+        setPediatricVisits(list);
+      },
+      (err) =>
+        handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/pediatricVisits`)
+    );
+
     return () => {
       unsubFam();
       unsubMembers();
@@ -453,6 +523,8 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       unsubSchedules();
       unsubAlerts();
       unsubMedicalReports();
+      unsubPediatricQuestions();
+      unsubPediatricVisits();
     };
   }, [authReady, user, activeFamilyId]);
 
@@ -483,6 +555,147 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const m = members.find((x) => x.uid === user?.uid);
     return m?.role ?? 'mama';
   }, [profile?.role, members, user?.uid]);
+
+  // Modo Relevo anchor & cross-device persistence
+  const persistLastSeen = useCallback(
+    async (ts: number) => {
+      if (!family || !user) return;
+      try {
+        localStorage.setItem(`nido_last_seen_${family.id}_${user.uid}`, String(ts));
+      } catch {
+        // Ignore storage errors
+      }
+      const memberDoc = members.find((m) => m.uid === user.uid);
+      if (memberDoc) {
+        try {
+          await updateDoc(doc(db, 'families', family.id, 'members', user.uid), {
+            lastSeenAtMs: ts,
+          });
+        } catch {
+          // Non-fatal if offline; localStorage holds local cursor
+        }
+      }
+    },
+    [family, user, members]
+  );
+
+  useEffect(() => {
+    if (!family || !user) return;
+    const storageKey = `nido_last_seen_${family.id}_${user.uid}`;
+    let localMs = 0;
+    try {
+      localMs = Number(localStorage.getItem(storageKey) ?? 0) || 0;
+    } catch {
+      localMs = 0;
+    }
+    const serverMs = members.find((m) => m.uid === user.uid)?.lastSeenAtMs ?? 0;
+    const bestStored = Math.max(localMs, serverMs);
+
+    if (bestStored > 0) {
+      setHandoffAnchorMs((prev) => (prev === null ? bestStored : prev));
+    } else {
+      // First time with Modo Relevo: anchor at user's latest event in last 24h (or now)
+      const myLatest = events.find((e) => e.authorUid === user.uid)?.timestampMs ?? 0;
+      const fallback =
+        myLatest > Date.now() - 24 * 60 * 60 * 1000 ? myLatest : Date.now();
+      setHandoffAnchorMs((prev) => (prev === null ? fallback : prev));
+      try {
+        localStorage.setItem(storageKey, String(fallback));
+      } catch {
+        // Ignore
+      }
+    }
+  }, [family, user, members, events]);
+
+  const handoffSummary = useMemo(() => {
+    if (!family || !user || handoffAnchorMs === null) return null;
+    return computeHandoffSummary({
+      events,
+      mamaCheckins,
+      alerts,
+      activeFeedingTimer: family.activeFeedingTimer,
+      activeSleepTimer: family.activeSleepTimer,
+      currentUserUid: user.uid,
+      sinceMs: handoffAnchorMs,
+      dayOfLife,
+      nowMs,
+    });
+  }, [family, user, handoffAnchorMs, events, mamaCheckins, alerts, dayOfLife, nowMs]);
+
+  useEffect(() => {
+    hasPendingHandoffRef.current = handoffSummary !== null;
+  }, [handoffSummary]);
+
+  const acknowledgeHandoff = useCallback(async () => {
+    const ts = Date.now();
+    setHandoffAnchorMs(ts);
+    await persistLastSeen(ts);
+  }, [persistLastSeen]);
+
+  // Update lastSeen when user leaves foreground IF there are no unread partner items,
+  // and reload anchor on return so Modo Relevo picks up away-time accurately.
+  useEffect(() => {
+    if (!family || !user) return;
+    const storageKey = `nido_last_seen_${family.id}_${user.uid}`;
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        if (!hasPendingHandoffRef.current) {
+          const now = Date.now();
+          try {
+            localStorage.setItem(storageKey, String(now));
+          } catch {
+            // Ignore
+          }
+          void persistLastSeen(now);
+        }
+      } else if (document.visibilityState === 'visible') {
+        try {
+          const saved = Number(localStorage.getItem(storageKey) ?? 0) || 0;
+          const serverSaved = members.find((m) => m.uid === user.uid)?.lastSeenAtMs ?? 0;
+          const best = Math.max(saved, serverSaved);
+          if (best > 0) setHandoffAnchorMs(best);
+        } catch {
+          // Ignore
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [family, user, members, persistLastSeen]);
+
+  // Growth Spurt detection & 1-tap dismissal
+  const rawGrowthSpurt = useMemo(() => {
+    if (!family) return null;
+    return computeGrowthSpurtStatus(events, dayOfLife, nowMs);
+  }, [family, events, dayOfLife, nowMs]);
+
+  useEffect(() => {
+    if (!family) {
+      setDismissedSpurtKey(null);
+      return;
+    }
+    try {
+      setDismissedSpurtKey(localStorage.getItem(`nido_spurt_dismissed_${family.id}`));
+    } catch {
+      setDismissedSpurtKey(null);
+    }
+  }, [family]);
+
+  const growthSpurt = useMemo(() => {
+    if (!rawGrowthSpurt) return null;
+    if (dismissedSpurtKey === rawGrowthSpurt.windowKey) return null;
+    return rawGrowthSpurt;
+  }, [rawGrowthSpurt, dismissedSpurtKey]);
+
+  const dismissGrowthSpurt = useCallback(() => {
+    if (!family || !rawGrowthSpurt) return;
+    setDismissedSpurtKey(rawGrowthSpurt.windowKey);
+    try {
+      localStorage.setItem(`nido_spurt_dismissed_${family.id}`, rawGrowthSpurt.windowKey);
+    } catch {
+      // Ignore
+    }
+  }, [family, rawGrowthSpurt]);
 
   // Reminder engine (local Web Notification + In-app banner fallback)
   const activeReminders = useMemo<InAppReminder[]>(() => {
@@ -901,6 +1114,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         'lastBreastUsed',
         'lastPoopColor',
         'nightMode',
+        'usefulPhones',
       ];
       for (const k of keys) {
         if (patch[k] !== undefined) allowed[k] = patch[k];
@@ -912,6 +1126,20 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     },
     [family]
+  );
+
+  const updateUsefulPhones = useCallback(
+    async (phones: UsefulPhones) => {
+      const sanitized: UsefulPhones = {};
+      if (phones.pediatra?.trim()) sanitized.pediatra = phones.pediatra.trim().slice(0, 30);
+      if (phones.centroSalud?.trim()) sanitized.centroSalud = phones.centroSalud.trim().slice(0, 30);
+      if (phones.matrona?.trim()) sanitized.matrona = phones.matrona.trim().slice(0, 30);
+      if (phones.urgenciasHospital?.trim()) {
+        sanitized.urgenciasHospital = phones.urgenciasHospital.trim().slice(0, 30);
+      }
+      await updateFamilyConfig({ usefulPhones: sanitized });
+    },
+    [updateFamilyConfig]
   );
 
   const updateNightMode = useCallback(
@@ -1069,10 +1297,11 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         label: options?.toastLabel ?? 'Guardado',
         expiresAt: Date.now() + 5000,
       });
+      void acknowledgeHandoff();
 
       return eventId;
     },
-    [user, family, myRole, dayOfLife]
+    [user, family, myRole, dayOfLife, acknowledgeHandoff]
   );
 
   const updateCareEvent = useCallback(
@@ -1133,11 +1362,12 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
           activeFeedingTimer: timer,
           updatedAt: serverTimestamp(),
         });
+        void acknowledgeHandoff();
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}`);
       }
     },
-    [user, family, myRole]
+    [user, family, myRole, acknowledgeHandoff]
   );
 
   const switchFeedingTimerSide = useCallback(async () => {
@@ -1216,7 +1446,8 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       label: 'Toma guardada',
       expiresAt: Date.now() + 5000,
     });
-  }, [user, family, myRole]);
+    void acknowledgeHandoff();
+  }, [user, family, myRole, acknowledgeHandoff]);
 
   const cancelFeedingTimer = useCallback(async () => {
     if (!family) return;
@@ -1243,10 +1474,11 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         activeSleepTimer: timer,
         updatedAt: serverTimestamp(),
       });
+      void acknowledgeHandoff();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}`);
     }
-  }, [user, family, myRole]);
+  }, [user, family, myRole, acknowledgeHandoff]);
 
   const stopSleepTimer = useCallback(async () => {
     if (!user || !family?.activeSleepTimer) return;
@@ -1281,7 +1513,8 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       label: 'Sueño guardado',
       expiresAt: Date.now() + 5000,
     });
-  }, [user, family, myRole]);
+    void acknowledgeHandoff();
+  }, [user, family, myRole, acknowledgeHandoff]);
 
   const cancelSleepTimer = useCallback(async () => {
     if (!family) return;
@@ -1326,11 +1559,12 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       try {
         await batch.commit();
+        void acknowledgeHandoff();
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, `families/${family.id}/mamaCheckins/${id}`);
       }
     },
-    [user, family, myRole]
+    [user, family, myRole, acknowledgeHandoff]
   );
 
   const addMilkStash = useCallback(
@@ -1347,11 +1581,12 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        void acknowledgeHandoff();
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, `families/${family.id}/milkStash/${id}`);
       }
     },
-    [user, family, myRole]
+    [user, family, myRole, acknowledgeHandoff]
   );
 
   const updateMilkStashStatus = useCallback(
@@ -1373,20 +1608,151 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     async (item: Omit<ScheduleItem, 'id' | 'authorUid' | 'createdAt' | 'updatedAt'>) => {
       if (!user || !family) return;
       const id = makeId('sc_');
+      const payload: Record<string, unknown> = {
+        target: item.target,
+        kind: item.kind,
+        title: item.title.trim().slice(0, 120),
+        enabled: item.enabled,
+        authorUid: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (item.timeHHMM) payload.timeHHMM = item.timeHHMM.slice(0, 10);
+      if (item.dateISO) payload.dateISO = item.dateISO.slice(0, 30);
+      if (item.dosage?.trim()) payload.dosage = item.dosage.trim().slice(0, 80);
+      if (
+        typeof item.intervalHours === 'number' &&
+        item.intervalHours >= 1 &&
+        item.intervalHours <= 72
+      ) {
+        payload.intervalHours = item.intervalHours;
+      }
+      if (item.category) payload.category = item.category;
+      if (item.notes?.trim()) payload.notes = item.notes.trim().slice(0, 300);
+      if (item.sourceKey) payload.sourceKey = item.sourceKey.slice(0, 60);
+      if (item.completed !== undefined) payload.completed = item.completed;
+      if (item.lastTakenDateKey) payload.lastTakenDateKey = item.lastTakenDateKey.slice(0, 16);
+
       try {
-        await setDoc(doc(db, 'families', family.id, 'schedules', id), {
-          ...item,
-          title: item.title.trim().slice(0, 120),
-          authorUid: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        await setDoc(doc(db, 'families', family.id, 'schedules', id), payload);
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, `families/${family.id}/schedules/${id}`);
       }
     },
     [user, family]
   );
+
+  const updateSchedule = useCallback(
+    async (id: string, patch: Partial<ScheduleItem>) => {
+      if (!family) return;
+      const allowed: Record<string, unknown> = { updatedAt: serverTimestamp() };
+      if (patch.target !== undefined) allowed.target = patch.target;
+      if (patch.kind !== undefined) allowed.kind = patch.kind;
+      if (patch.title !== undefined && patch.title.trim()) {
+        allowed.title = patch.title.trim().slice(0, 120);
+      }
+      if (patch.timeHHMM !== undefined) allowed.timeHHMM = patch.timeHHMM.slice(0, 10);
+      if (patch.dateISO !== undefined) allowed.dateISO = patch.dateISO.slice(0, 30);
+      if (patch.dosage !== undefined) allowed.dosage = patch.dosage.trim().slice(0, 80);
+      if (
+        typeof patch.intervalHours === 'number' &&
+        patch.intervalHours >= 1 &&
+        patch.intervalHours <= 72
+      ) {
+        allowed.intervalHours = patch.intervalHours;
+      }
+      if (patch.category !== undefined) allowed.category = patch.category;
+      if (patch.notes !== undefined) allowed.notes = patch.notes.trim().slice(0, 300);
+      if (patch.enabled !== undefined) allowed.enabled = patch.enabled;
+      if (patch.completed !== undefined) allowed.completed = patch.completed;
+      if (patch.lastTakenDateKey !== undefined) {
+        allowed.lastTakenDateKey = patch.lastTakenDateKey.slice(0, 16);
+      }
+      try {
+        await updateDoc(doc(db, 'families', family.id, 'schedules', id), allowed);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}/schedules/${id}`);
+      }
+    },
+    [family]
+  );
+
+  const logMedicationDose = useCallback(
+    async (schedule: ScheduleItem, timestampMs = Date.now()) => {
+      if (!user || !family) return;
+      const eventId = makeId('ev_');
+      const todayKey = getMadridDateKey(timestampMs);
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'families', family.id, 'events', eventId), {
+        type: 'medication_log',
+        timestampMs,
+        authorUid: user.uid,
+        authorRole: myRole,
+        details: {
+          scheduleId: schedule.id,
+          title: schedule.title,
+          ...(schedule.dosage ? { dosage: schedule.dosage } : {}),
+          target: schedule.target,
+          ...(schedule.intervalHours ? { intervalHours: schedule.intervalHours } : {}),
+        },
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'families', family.id, 'schedules', schedule.id), {
+        lastTakenDateKey: todayKey,
+        updatedAt: serverTimestamp(),
+      });
+      try {
+        await batch.commit();
+        setToast({
+          id: makeId('t_'),
+          eventId,
+          label: `Dosis de ${schedule.title} guardada`,
+          expiresAt: Date.now() + 5000,
+        });
+        void acknowledgeHandoff();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `families/${family.id}/events/${eventId}`);
+      }
+    },
+    [user, family, myRole, acknowledgeHandoff]
+  );
+
+  const seedMadridHealthCalendar = useCallback(async (): Promise<{ addedCount: number }> => {
+    if (!user || !family) return { addedCount: 0 };
+    const milestones = buildMadridHealthCalendar(family.birthDateTime);
+    const existingKeys = new Set(
+      schedules.map((s) => s.sourceKey).filter((k): k is string => Boolean(k))
+    );
+    const toAdd = milestones.filter((m) => !existingKeys.has(m.sourceKey));
+    if (toAdd.length === 0) return { addedCount: 0 };
+
+    const batch = writeBatch(db);
+    for (const m of toAdd) {
+      const id = makeId('sc_');
+      batch.set(doc(db, 'families', family.id, 'schedules', id), {
+        target: 'bebe',
+        kind: 'cita',
+        title: m.title.slice(0, 120),
+        dateISO: m.dateISO,
+        timeHHMM: m.timeHHMM,
+        category: m.category,
+        notes: m.notes.slice(0, 300),
+        sourceKey: m.sourceKey,
+        enabled: true,
+        completed: false,
+        authorUid: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    try {
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `families/${family.id}/schedules`);
+    }
+    return { addedCount: toAdd.length };
+  }, [user, family, schedules]);
 
   const toggleScheduleTakenToday = useCallback(
     async (item: ScheduleItem) => {
@@ -1427,6 +1793,146 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await deleteDoc(doc(db, 'families', family.id, 'schedules', id));
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, `families/${family.id}/schedules/${id}`);
+      }
+    },
+    [family]
+  );
+
+  const addPediatricQuestion = useCallback(
+    async (text: string) => {
+      if (!user || !family) return;
+      const clean = text.trim().slice(0, 400);
+      if (!clean) return;
+      const id = makeId('pq_');
+      try {
+        await setDoc(doc(db, 'families', family.id, 'pediatricQuestions', id), {
+          text: clean,
+          answered: false,
+          authorUid: user.uid,
+          authorRole: myRole,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        void acknowledgeHandoff();
+      } catch (err) {
+        handleFirestoreError(
+          err,
+          OperationType.CREATE,
+          `families/${family.id}/pediatricQuestions/${id}`
+        );
+      }
+    },
+    [user, family, myRole, acknowledgeHandoff]
+  );
+
+  const togglePediatricQuestionAnswered = useCallback(
+    async (q: PediatricQuestion) => {
+      if (!family) return;
+      const nextAnswered = !q.answered;
+      try {
+        await updateDoc(doc(db, 'families', family.id, 'pediatricQuestions', q.id), {
+          answered: nextAnswered,
+          answeredAtMs: nextAnswered ? Date.now() : 0,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(
+          err,
+          OperationType.UPDATE,
+          `families/${family.id}/pediatricQuestions/${q.id}`
+        );
+      }
+    },
+    [family]
+  );
+
+  const deletePediatricQuestion = useCallback(
+    async (id: string) => {
+      if (!family) return;
+      try {
+        await deleteDoc(doc(db, 'families', family.id, 'pediatricQuestions', id));
+      } catch (err) {
+        handleFirestoreError(
+          err,
+          OperationType.DELETE,
+          `families/${family.id}/pediatricQuestions/${id}`
+        );
+      }
+    },
+    [family]
+  );
+
+  const savePediatricVisit = useCallback(
+    async (input: {
+      visitAtMs?: number;
+      weightGrams?: number;
+      heightCm?: number;
+      notes?: string;
+    }) => {
+      if (!user || !family) return;
+      const visitAtMs = input.visitAtMs ?? Date.now();
+      const visitId = makeId('pv_');
+      const batch = writeBatch(db);
+
+      const visitPayload: Record<string, unknown> = {
+        visitAtMs,
+        authorUid: user.uid,
+        authorRole: myRole,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (
+        typeof input.weightGrams === 'number' &&
+        input.weightGrams >= 400 &&
+        input.weightGrams <= 25000
+      ) {
+        visitPayload.weightGrams = input.weightGrams;
+        // Also log a CareEvent weight entry so weight chart & history stay in sync
+        const weightEvId = makeId('ev_');
+        batch.set(doc(db, 'families', family.id, 'events', weightEvId), {
+          type: 'weight',
+          timestampMs: visitAtMs,
+          authorUid: user.uid,
+          authorRole: myRole,
+          details: { weightGrams: input.weightGrams },
+          notes: 'Peso en revisión pediátrica',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (typeof input.heightCm === 'number' && input.heightCm >= 25 && input.heightCm <= 120) {
+        visitPayload.heightCm = input.heightCm;
+      }
+      if (input.notes?.trim()) {
+        visitPayload.notes = input.notes.trim().slice(0, 1000);
+      }
+
+      batch.set(doc(db, 'families', family.id, 'pediatricVisits', visitId), visitPayload);
+      try {
+        await batch.commit();
+        void acknowledgeHandoff();
+      } catch (err) {
+        handleFirestoreError(
+          err,
+          OperationType.CREATE,
+          `families/${family.id}/pediatricVisits/${visitId}`
+        );
+      }
+    },
+    [user, family, myRole, acknowledgeHandoff]
+  );
+
+  const deletePediatricVisit = useCallback(
+    async (id: string) => {
+      if (!family) return;
+      try {
+        await deleteDoc(doc(db, 'families', family.id, 'pediatricVisits', id));
+      } catch (err) {
+        handleFirestoreError(
+          err,
+          OperationType.DELETE,
+          `families/${family.id}/pediatricVisits/${id}`
+        );
       }
     },
     [family]
@@ -1665,6 +2171,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         deliveryType: family.deliveryType,
         hadEpisiotomyOrTear: family.hadEpisiotomyOrTear,
         nightMode: family.nightMode ?? 'auto',
+        ...(family.usefulPhones ? { usefulPhones: family.usefulPhones } : {}),
       },
       events: events.map((e) => ({
         type: e.type,
@@ -1700,9 +2207,26 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ...(s.timeHHMM ? { timeHHMM: s.timeHHMM } : {}),
         ...(s.dateISO ? { dateISO: s.dateISO } : {}),
         ...(s.dosage ? { dosage: s.dosage } : {}),
+        ...(s.intervalHours ? { intervalHours: s.intervalHours } : {}),
+        ...(s.category ? { category: s.category } : {}),
+        ...(s.notes ? { notes: s.notes } : {}),
+        ...(s.sourceKey ? { sourceKey: s.sourceKey } : {}),
         enabled: s.enabled,
         ...(s.completed !== undefined ? { completed: s.completed } : {}),
         ...(s.lastTakenDateKey ? { lastTakenDateKey: s.lastTakenDateKey } : {}),
+      })),
+      pediatricQuestions: pediatricQuestions.map((q) => ({
+        text: q.text,
+        answered: q.answered,
+        ...(q.answeredAtMs ? { answeredAtMs: q.answeredAtMs } : {}),
+        authorRole: q.authorRole,
+      })),
+      pediatricVisits: pediatricVisits.map((v) => ({
+        visitAtMs: v.visitAtMs,
+        ...(v.weightGrams ? { weightGrams: v.weightGrams } : {}),
+        ...(v.heightCm ? { heightCm: v.heightCm } : {}),
+        ...(v.notes ? { notes: v.notes } : {}),
+        authorRole: v.authorRole,
       })),
     };
 
@@ -1715,7 +2239,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     a.download = `Nido_copia_${family.babyName.replace(/\s+/g, '_')}_${getMadridDateKey(Date.now())}.json`;
     a.click();
     URL.revokeObjectURL(url);
-  }, [family, events, mamaCheckins, milkStash, schedules]);
+  }, [family, events, mamaCheckins, milkStash, schedules, pediatricQuestions, pediatricVisits]);
 
   const exportEventsCsv = useCallback(() => {
     if (!family) return;
@@ -1931,12 +2455,87 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
               ...(typeof sc.timeHHMM === 'string' ? { timeHHMM: sc.timeHHMM.slice(0, 10) } : {}),
               ...(typeof sc.dateISO === 'string' ? { dateISO: sc.dateISO.slice(0, 30) } : {}),
               ...(typeof sc.dosage === 'string' ? { dosage: sc.dosage.slice(0, 80) } : {}),
+              ...(typeof sc.intervalHours === 'number' &&
+              sc.intervalHours >= 1 &&
+              sc.intervalHours <= 72
+                ? { intervalHours: sc.intervalHours }
+                : {}),
+              ...(sc.category === 'general' ||
+              sc.category === 'revision' ||
+              sc.category === 'vacuna'
+                ? { category: sc.category }
+                : {}),
+              ...(typeof sc.notes === 'string' && sc.notes.trim()
+                ? { notes: sc.notes.trim().slice(0, 300) }
+                : {}),
+              ...(typeof sc.sourceKey === 'string' && sc.sourceKey.trim()
+                ? { sourceKey: sc.sourceKey.trim().slice(0, 60) }
+                : {}),
               enabled: Boolean(sc.enabled),
               ...(typeof sc.completed === 'boolean' ? { completed: sc.completed } : {}),
               ...(typeof sc.lastTakenDateKey === 'string'
                 ? { lastTakenDateKey: sc.lastTakenDateKey.slice(0, 16) }
                 : {}),
               authorUid: user.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+          importedCount += 1;
+        }
+      }
+
+      if (Array.isArray(parsed.pediatricQuestions)) {
+        for (const item of parsed.pediatricQuestions) {
+          if (!item || typeof item !== 'object') continue;
+          const q = item as Record<string, unknown>;
+          if (typeof q.text !== 'string' || !q.text.trim()) continue;
+          const qText = q.text.trim().slice(0, 400);
+          const qAnswered = Boolean(q.answered);
+          const qAnsweredAtMs =
+            typeof q.answeredAtMs === 'number' && q.answeredAtMs >= 0 ? q.answeredAtMs : null;
+          const id = makeId('imp_pq_');
+          const role: ParentRole = q.authorRole === 'papa' ? 'papa' : 'mama';
+          ops.push((b) =>
+            b.set(doc(db, 'families', family.id, 'pediatricQuestions', id), {
+              text: qText,
+              answered: qAnswered,
+              ...(qAnsweredAtMs !== null ? { answeredAtMs: qAnsweredAtMs } : {}),
+              authorUid: user.uid,
+              authorRole: role,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+          importedCount += 1;
+        }
+      }
+
+      if (Array.isArray(parsed.pediatricVisits)) {
+        for (const item of parsed.pediatricVisits) {
+          if (!item || typeof item !== 'object') continue;
+          const v = item as Record<string, unknown>;
+          if (typeof v.visitAtMs !== 'number' || v.visitAtMs <= 0) continue;
+          const visitAtMs = v.visitAtMs;
+          const weightGrams =
+            typeof v.weightGrams === 'number' && v.weightGrams >= 400 && v.weightGrams <= 25000
+              ? v.weightGrams
+              : null;
+          const heightCm =
+            typeof v.heightCm === 'number' && v.heightCm >= 25 && v.heightCm <= 120
+              ? v.heightCm
+              : null;
+          const notesStr = typeof v.notes === 'string' && v.notes.trim() ? v.notes.trim().slice(0, 1000) : null;
+          const id = makeId('imp_pv_');
+          const role: ParentRole = v.authorRole === 'papa' ? 'papa' : 'mama';
+          ops.push((b) =>
+            b.set(doc(db, 'families', family.id, 'pediatricVisits', id), {
+              visitAtMs,
+              ...(weightGrams !== null ? { weightGrams } : {}),
+              ...(heightCm !== null ? { heightCm } : {}),
+              ...(notesStr !== null ? { notes: notesStr } : {}),
+              authorUid: user.uid,
+              authorRole: role,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             })
@@ -1996,6 +2595,14 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ops.push((b) => b.delete(doc(db, 'families', family.id, 'alerts', al.id)));
       deletedCount += 1;
     }
+    for (const q of pediatricQuestions) {
+      ops.push((b) => b.delete(doc(db, 'families', family.id, 'pediatricQuestions', q.id)));
+      deletedCount += 1;
+    }
+    for (const v of pediatricVisits) {
+      ops.push((b) => b.delete(doc(db, 'families', family.id, 'pediatricVisits', v.id)));
+      deletedCount += 1;
+    }
 
     for (const rep of medicalReports) {
       try {
@@ -2036,7 +2643,18 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     return { deletedCount, partnerCheckinsRemaining };
-  }, [user, family, events, mamaCheckins, milkStash, schedules, alerts, medicalReports]);
+  }, [
+    user,
+    family,
+    events,
+    mamaCheckins,
+    milkStash,
+    schedules,
+    alerts,
+    pediatricQuestions,
+    pediatricVisits,
+    medicalReports,
+  ]);
 
   const value: NidoContextValue = {
     authReady,
@@ -2051,8 +2669,14 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     schedules,
     alerts,
     medicalReports,
+    pediatricQuestions,
+    pediatricVisits,
     summary24h,
     sleepWindow,
+    handoffSummary,
+    acknowledgeHandoff,
+    growthSpurt,
+    dismissGrowthSpurt,
     dayOfLife,
     isDark,
     nowMs,
@@ -2067,6 +2691,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     createFamily,
     joinFamily,
     updateFamilyConfig,
+    updateUsefulPhones,
     updateNightMode,
     updateNotificationPrefs,
     enablePushNotifications,
@@ -2085,11 +2710,19 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     addMilkStash,
     updateMilkStashStatus,
     addSchedule,
+    updateSchedule,
+    logMedicationDose,
+    seedMadridHealthCalendar,
     toggleScheduleTakenToday,
     toggleScheduleCompleted,
     deleteSchedule,
     createFamilyAlert,
     resolveAlert,
+    addPediatricQuestion,
+    togglePediatricQuestionAnswered,
+    deletePediatricQuestion,
+    savePediatricVisit,
+    deletePediatricVisit,
     addMedicalReport,
     fetchMedicalReportPages,
     deleteMedicalReport,

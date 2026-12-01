@@ -3,41 +3,73 @@ import {
   AlertTriangle,
   Calendar,
   Check,
+  ClipboardList,
   Droplets,
+  FileDown,
+  MessageCircleQuestion,
+  Pencil,
   Phone,
+  Pill,
   Plus,
   Scale,
   ShieldAlert,
+  Stethoscope,
   Thermometer,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useNido } from '@/src/contexts/NidoContext';
+import { useHistoryBack } from '@/src/hooks/useHistoryBack';
 import {
+  buildPediatricVisitReport,
+  exportPediatricVisitPdf,
   formatDateES,
   formatFullDateTimeES,
+  formatHHMM,
+  formatMedicationLastDoseText,
+  formatTimeAgo,
   getMadridDateKey,
+  getMedicationLastDose,
+  type MedicationLastDoseInfo,
+  toDatetimeLocalValue,
 } from '@/src/lib/clinical';
-import { BABY_EMERGENCY_SIGNS } from '@/src/types/nido';
+import {
+  BABY_EMERGENCY_SIGNS,
+  type ScheduleItem,
+  type UsefulPhones,
+} from '@/src/types/nido';
 import { MedicalReportsSection } from '@/src/components/MedicalReportsSection';
 
 export const SaludView: React.FC = () => {
   const {
     family,
     dayOfLife,
+    nowMs,
     events,
+    alerts,
     milkStash,
     updateMilkStashStatus,
     schedules,
     addSchedule,
-    toggleScheduleTakenToday,
+    updateSchedule,
+    logMedicationDose,
+    seedMadridHealthCalendar,
     toggleScheduleCompleted,
     deleteSchedule,
     logQuickEvent,
+    pediatricQuestions,
+    addPediatricQuestion,
+    togglePediatricQuestionAnswered,
+    deletePediatricQuestion,
+    pediatricVisits,
+    savePediatricVisit,
+    deletePediatricVisit,
+    updateUsefulPhones,
   } = useNido();
 
   const [newWeight, setNewWeight] = useState('');
   const [newTemp, setNewTemp] = useState('');
-  const [showEmergencyScreen, setShowEmergencyScreen] = useState(false);
+  const [showEmergencySigns, setShowEmergencySigns] = useState(true);
 
   // Add appointment or baby med
   const [showAddSched, setShowAddSched] = useState(false);
@@ -46,6 +78,41 @@ export const SaludView: React.FC = () => {
   const [schedDate, setSchedDate] = useState(() => getMadridDateKey(Date.now()));
   const [schedTime, setSchedTime] = useState('10:00');
   const [schedDosage, setSchedDosage] = useState('');
+  const [schedIntervalHours, setSchedIntervalHours] = useState('');
+  const [schedNotes, setSchedNotes] = useState('');
+
+  // Madrid calendar status banner
+  const [calendarFeedback, setCalendarFeedback] = useState<string | null>(null);
+
+  // Edit appointment modal
+  const [editingAppt, setEditingAppt] = useState<ScheduleItem | null>(null);
+  const [editApptTitle, setEditApptTitle] = useState('');
+  const [editApptDate, setEditApptDate] = useState('');
+  const [editApptTime, setEditApptTime] = useState('');
+  const [editApptNotes, setEditApptNotes] = useState('');
+  useHistoryBack(editingAppt !== null, () => setEditingAppt(null));
+
+  // Double-dose guard confirmation modal
+  const [pendingEarlyMed, setPendingEarlyMed] = useState<{
+    med: ScheduleItem;
+    lastDose: MedicationLastDoseInfo;
+  } | null>(null);
+  useHistoryBack(pendingEarlyMed !== null, () => setPendingEarlyMed(null));
+
+  // Pediatric Questions & Visit Prep & Save Visit
+  const [newQuestion, setNewQuestion] = useState('');
+  const [showVisitPrep, setShowVisitPrep] = useState(false);
+  useHistoryBack(showVisitPrep, () => setShowVisitPrep(false));
+  const [showSaveVisitForm, setShowSaveVisitForm] = useState(false);
+  useHistoryBack(showSaveVisitForm, () => setShowSaveVisitForm(false));
+  const [visitDateTime, setVisitDateTime] = useState(() => toDatetimeLocalValue(Date.now()));
+  const [visitWeightGrams, setVisitWeightGrams] = useState('');
+  const [visitHeightCm, setVisitHeightCm] = useState('');
+  const [visitNotes, setVisitNotes] = useState('');
+
+  // Useful Phones edit state
+  const [editingPhones, setEditingPhones] = useState(false);
+  const [phoneForm, setPhoneForm] = useState<UsefulPhones>({});
 
   const weightPoints = useMemo(() => {
     if (!family) return [];
@@ -65,9 +132,21 @@ export const SaludView: React.FC = () => {
     return all;
   }, [family, events]);
 
+  const visitReport = useMemo(() => {
+    if (!family) return null;
+    return buildPediatricVisitReport({
+      family,
+      events,
+      schedules,
+      alerts,
+      questions: pediatricQuestions,
+      visits: pediatricVisits,
+      nowMs,
+    });
+  }, [family, events, schedules, alerts, pediatricQuestions, pediatricVisits, nowMs]);
+
   if (!family) return null;
 
-  const todayKey = getMadridDateKey(Date.now());
   const latestWeight = weightPoints[weightPoints.length - 1]?.grams ?? family.birthWeightGrams;
   const pctChange = ((latestWeight - family.birthWeightGrams) / family.birthWeightGrams) * 100;
   const hasRecoveredBirthWeight =
@@ -84,6 +163,43 @@ export const SaludView: React.FC = () => {
   const appointments = schedules
     .filter((s) => s.kind === 'cita')
     .sort((a, b) => (a.dateISO ?? '').localeCompare(b.dateISO ?? ''));
+
+  const sortedQuestions = [...pediatricQuestions].sort((a, b) => {
+    if (a.answered !== b.answered) return a.answered ? 1 : -1;
+    return String(a.id).localeCompare(String(b.id));
+  });
+  const pendingQuestionsCount = pediatricQuestions.filter((q) => !q.answered).length;
+  const sortedVisits = [...pediatricVisits].sort((a, b) => b.visitAtMs - a.visitAtMs);
+
+  const phones = family.usefulPhones ?? {};
+  const familyPhoneRows: { key: keyof UsefulPhones; label: string; placeholder: string }[] = [
+    { key: 'pediatra', label: 'Pediatra', placeholder: 'Ej. 91 000 00 00' },
+    { key: 'centroSalud', label: 'Centro de salud', placeholder: 'Ej. 91 000 00 00' },
+    { key: 'matrona', label: 'Matrona', placeholder: 'Ej. 600 000 000' },
+    { key: 'urgenciasHospital', label: 'Urgencias del hospital', placeholder: 'Ej. 91 000 00 00' },
+  ];
+
+  const handleAttemptMedicationDose = async (med: ScheduleItem) => {
+    const lastDose = getMedicationLastDose(events, med.id, med.title);
+    if (
+      med.intervalHours &&
+      med.intervalHours > 0 &&
+      lastDose &&
+      nowMs - lastDose.timestampMs < med.intervalHours * 3600_000
+    ) {
+      setPendingEarlyMed({ med, lastDose });
+      return;
+    }
+    await logMedicationDose(med);
+  };
+
+  const openEditAppointment = (c: ScheduleItem) => {
+    setEditingAppt(c);
+    setEditApptTitle(c.title);
+    setEditApptDate(c.dateISO ?? getMadridDateKey(Date.now()));
+    setEditApptTime(c.timeHHMM ?? '10:00');
+    setEditApptNotes(c.notes ?? '');
+  };
 
   return (
     <div className="space-y-4 pb-6">
@@ -108,6 +224,155 @@ export const SaludView: React.FC = () => {
           </a>
         </div>
       )}
+
+      {/* PREPARAR VISITA AL PEDIATRA + PREGUNTAS */}
+      <div className="rounded-3xl bg-[var(--nido-surface)] border border-[var(--nido-border)] p-5 space-y-4">
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <Stethoscope className="w-4 h-4 text-[var(--nido-sage)]" />
+              <h3 className="text-base font-semibold">Visita al pediatra</h3>
+            </div>
+            <p className="text-xs text-[var(--nido-text-muted)] mt-0.5">
+              {sortedVisits[0]
+                ? `Última revisión: ${formatDateES(sortedVisits[0].visitAtMs)}`
+                : 'Prepara el resumen y anota tus dudas para la consulta'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowVisitPrep(true)}
+            className="min-h-[42px] px-3.5 rounded-xl bg-[var(--nido-sage)] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 active:scale-[0.98]"
+          >
+            <ClipboardList className="w-4 h-4" />
+            Preparar visita
+          </button>
+        </div>
+
+        {/* Preguntas para el pediatra */}
+        <div className="space-y-2.5 pt-1 border-t border-[var(--nido-border)]">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-semibold text-[var(--nido-text-muted)] flex items-center gap-1.5">
+              <MessageCircleQuestion className="w-3.5 h-3.5 text-[var(--nido-sage)]" />
+              Preguntas para el pediatra ({pendingQuestionsCount} pend.)
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setVisitDateTime(toDatetimeLocalValue(Date.now()));
+                setVisitWeightGrams('');
+                setVisitHeightCm('');
+                setVisitNotes('');
+                setShowSaveVisitForm(true);
+              }}
+              className="text-xs font-semibold text-[var(--nido-sage-strong)]"
+            >
+              + Registrar revisión
+            </button>
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!newQuestion.trim()) return;
+              const txt = newQuestion.trim();
+              setNewQuestion('');
+              await addPediatricQuestion(txt);
+            }}
+            className="flex items-center gap-2"
+          >
+            <input
+              type="text"
+              maxLength={400}
+              value={newQuestion}
+              onChange={(e) => setNewQuestion(e.target.value)}
+              placeholder="Anotar pregunta o duda..."
+              className="flex-1 min-h-[44px] rounded-xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-3 text-sm"
+            />
+            <button
+              type="submit"
+              className="min-h-[44px] px-3.5 rounded-xl bg-[var(--nido-sage)] text-white text-xs font-semibold shrink-0"
+            >
+              Añadir
+            </button>
+          </form>
+
+          {sortedQuestions.length > 0 && (
+            <div className="space-y-1.5">
+              {sortedQuestions.map((q) => (
+                <div
+                  key={q.id}
+                  className="flex items-start justify-between gap-2 rounded-2xl bg-[var(--nido-bg)] p-2.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => togglePediatricQuestionAnswered(q)}
+                    className="flex items-start gap-2.5 flex-1 text-left"
+                  >
+                    <span
+                      className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
+                        q.answered
+                          ? 'bg-[var(--nido-sage)] border-[var(--nido-sage)] text-white'
+                          : 'border-[var(--nido-border)]'
+                      }`}
+                    >
+                      {q.answered && <Check className="w-3.5 h-3.5" />}
+                    </span>
+                    <span
+                      className={`text-xs leading-relaxed ${
+                        q.answered ? 'line-through text-[var(--nido-text-muted)]' : ''
+                      }`}
+                    >
+                      {q.text}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => deletePediatricQuestion(q.id)}
+                    aria-label="Eliminar pregunta"
+                    className="min-h-[36px] min-w-[36px] flex items-center justify-center text-[var(--nido-text-muted)] shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {sortedVisits.length > 0 && (
+            <div className="pt-2 space-y-1.5">
+              <p className="text-[11px] font-semibold text-[var(--nido-text-muted)]">
+                Revisiones guardadas
+              </p>
+              {sortedVisits.slice(0, 3).map((v) => (
+                <div
+                  key={v.id}
+                  className="rounded-2xl bg-[var(--nido-bg)] px-3 py-2 flex items-start justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <p className="font-semibold">
+                      {formatDateES(v.visitAtMs)}
+                      {v.weightGrams ? ` · ${v.weightGrams} g` : ''}
+                      {v.heightCm ? ` · ${v.heightCm} cm` : ''}
+                    </p>
+                    {v.notes && (
+                      <p className="text-[var(--nido-text-muted)] mt-0.5 leading-snug">{v.notes}</p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => deletePediatricVisit(v.id)}
+                    aria-label="Eliminar revisión"
+                    className="min-h-[34px] min-w-[34px] flex items-center justify-center text-[var(--nido-text-muted)] shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
 
       {/* MEDICAL REPORTS SECTION */}
       <MedicalReportsSection />
@@ -254,12 +519,12 @@ export const SaludView: React.FC = () => {
         </div>
       </div>
 
-      {/* BABY SUPPLEMENTS, MEDS & APPOINTMENTS */}
+      {/* BABY SUPPLEMENTS, MEDICATIONS (NO DOUBLE DOSE) & APPOINTMENTS / MADRID CALENDAR */}
       <div className="rounded-3xl bg-[var(--nido-surface)] border border-[var(--nido-border)] p-5 space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Calendar className="w-4 h-4 text-[var(--nido-sage)]" />
-            <h3 className="text-base font-semibold">Suplementos y citas</h3>
+            <h3 className="text-base font-semibold">Medicación y citas</h3>
           </div>
           <button
             type="button"
@@ -276,17 +541,24 @@ export const SaludView: React.FC = () => {
             onSubmit={async (e) => {
               e.preventDefault();
               if (!schedTitle.trim()) return;
+              const parsedInterval = Number(schedIntervalHours);
               await addSchedule({
                 target: 'bebe',
                 kind: schedKind,
                 title: schedTitle.trim(),
                 timeHHMM: schedTime,
-                ...(schedKind === 'cita' ? { dateISO: schedDate, completed: false } : {}),
-                ...(schedDosage.trim() ? { dosage: schedDosage.trim() } : {}),
+                ...(schedKind === 'cita' ? { dateISO: schedDate, completed: false, category: 'general' as const } : {}),
+                ...(schedKind === 'cita' && schedNotes.trim() ? { notes: schedNotes.trim() } : {}),
+                ...(schedKind !== 'cita' && schedDosage.trim() ? { dosage: schedDosage.trim() } : {}),
+                ...(schedKind !== 'cita' && Number.isFinite(parsedInterval) && parsedInterval > 0
+                  ? { intervalHours: parsedInterval }
+                  : {}),
                 enabled: true,
               });
               setSchedTitle('');
               setSchedDosage('');
+              setSchedIntervalHours('');
+              setSchedNotes('');
               setShowAddSched(false);
             }}
             className="space-y-2.5 rounded-2xl bg-[var(--nido-bg)] p-3.5"
@@ -319,7 +591,9 @@ export const SaludView: React.FC = () => {
               placeholder={
                 schedKind === 'cita'
                   ? 'Ej. Prueba del talón / Pediatra 15 días'
-                  : 'Ej. Vitamina D 400 UI'
+                  : schedKind === 'medicacion'
+                    ? 'Ej. Paracetamol gotas'
+                    : 'Ej. Vitamina D'
               }
               className="w-full min-h-[44px] rounded-xl bg-[var(--nido-surface)] border border-[var(--nido-border)] px-3 text-sm"
             />
@@ -336,7 +610,7 @@ export const SaludView: React.FC = () => {
                   type="text"
                   value={schedDosage}
                   onChange={(e) => setSchedDosage(e.target.value)}
-                  placeholder="Dosis (ej. 6 gotas)"
+                  placeholder="Dosis que te pautaron"
                   className="w-full min-h-[44px] rounded-xl bg-[var(--nido-surface)] border border-[var(--nido-border)] px-3 text-sm"
                 />
               )}
@@ -347,6 +621,53 @@ export const SaludView: React.FC = () => {
                 className="w-full min-h-[44px] rounded-xl bg-[var(--nido-surface)] border border-[var(--nido-border)] px-3 text-sm"
               />
             </div>
+            {schedKind === 'cita' ? (
+              <input
+                type="text"
+                maxLength={240}
+                value={schedNotes}
+                onChange={(e) => setSchedNotes(e.target.value)}
+                placeholder="Notas (opcional: lugar, vacunas, dudas...)"
+                className="w-full min-h-[42px] rounded-xl bg-[var(--nido-surface)] border border-[var(--nido-border)] px-3 text-xs"
+              />
+            ) : (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[11px] text-[var(--nido-text-muted)]">
+                    Aviso si aún no han pasado (horas, opcional):
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={72}
+                    step="0.5"
+                    value={schedIntervalHours}
+                    onChange={(e) => setSchedIntervalHours(e.target.value)}
+                    placeholder="Ej. 6"
+                    className="w-20 min-h-[36px] rounded-xl bg-[var(--nido-surface)] border border-[var(--nido-border)] px-2.5 text-xs text-center tabular-nums"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[4, 6, 8, 12, 24].map((h) => (
+                    <button
+                      key={h}
+                      type="button"
+                      onClick={() => setSchedIntervalHours(String(h))}
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold tabular-nums ${
+                        schedIntervalHours === String(h)
+                          ? 'border-[var(--nido-sage)] bg-[var(--nido-sage-soft)] text-[var(--nido-sage-strong)]'
+                          : 'border-[var(--nido-border)] text-[var(--nido-text-muted)]'
+                      }`}
+                    >
+                      Cada {h} h
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-[var(--nido-text-muted)]">
+                  Tú escribes la dosis y el intervalo pautado por tu pediatra; Nido nunca calcula dosis.
+                </p>
+              </div>
+            )}
             <button
               type="submit"
               className="w-full min-h-[44px] rounded-xl bg-[var(--nido-sage)] text-white text-sm font-semibold"
@@ -356,76 +677,119 @@ export const SaludView: React.FC = () => {
           </form>
         )}
 
-        {/* Baby Meds */}
+        {/* Baby Meds & Supplements with Double-Dose Guard */}
         {babyMeds.length > 0 && (
           <div className="space-y-2">
-            <p className="text-xs font-semibold text-[var(--nido-text-muted)]">
+            <p className="text-xs font-semibold text-[var(--nido-text-muted)] flex items-center gap-1.5">
+              <Pill className="w-3.5 h-3.5 text-[var(--nido-sage)]" />
               Suplementos y medicación diaria
             </p>
             {babyMeds.map((m) => {
-              const taken = m.lastTakenDateKey === todayKey;
+              const lastDose = getMedicationLastDose(events, m.id, m.title);
               return (
                 <div
                   key={m.id}
-                  className="flex items-center justify-between gap-2 rounded-2xl bg-[var(--nido-bg)] p-3"
+                  className="rounded-2xl bg-[var(--nido-bg)] p-3 space-y-2"
                 >
-                  <button
-                    type="button"
-                    onClick={() => toggleScheduleTakenToday(m)}
-                    className="flex items-center gap-3 flex-1 text-left"
-                  >
-                    <span
-                      className={`w-6 h-6 rounded-lg border flex items-center justify-center shrink-0 ${
-                        taken
-                          ? 'bg-[var(--nido-sage)] border-[var(--nido-sage)] text-white'
-                          : 'border-[var(--nido-border)]'
-                      }`}
-                    >
-                      {taken && <Check className="w-4 h-4" />}
-                    </span>
-                    <div>
-                      <p className="text-sm font-semibold">{m.title}</p>
-                      <p className="text-xs text-[var(--nido-text-muted)]">
-                        {m.timeHHMM || ''} {m.dosage ? `· ${m.dosage}` : ''}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold">
+                        {m.title}
+                        {m.dosage ? ` · ${m.dosage}` : ''}
+                      </p>
+                      <p className="text-xs text-[var(--nido-text-muted)] mt-0.5 leading-snug">
+                        {formatMedicationLastDoseText(m.title, lastDose, nowMs)}
+                        {m.intervalHours ? ` · cada ${m.intervalHours} h` : ''}
                       </p>
                     </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => deleteSchedule(m.id)}
-                    aria-label="Eliminar"
-                    className="min-h-[40px] min-w-[40px] flex items-center justify-center text-[var(--nido-text-muted)]"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteSchedule(m.id)}
+                      aria-label="Eliminar medicación"
+                      className="min-h-[36px] min-w-[36px] flex items-center justify-center text-[var(--nido-text-muted)] shrink-0"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => updateSchedule(m.id, { enabled: !m.enabled })}
+                      className="text-[11px] font-medium text-[var(--nido-text-muted)] underline"
+                    >
+                      {m.enabled ? 'Activa en Hoy' : 'Pausada (activar)'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAttemptMedicationDose(m)}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[var(--nido-sage)] text-white text-xs font-semibold active:scale-[0.98]"
+                    >
+                      Registrar dosis
+                    </button>
+                  </div>
                 </div>
               );
             })}
           </div>
         )}
 
-        {/* Appointments */}
-        <div className="space-y-2">
-          <p className="text-xs font-semibold text-[var(--nido-text-muted)]">
-            Citas, prueba del talón y vacunas
+        {/* Appointments & Madrid Child Health / Vaccine Calendar */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <p className="text-xs font-semibold text-[var(--nido-text-muted)]">
+              Citas, vacunas y calendario de salud (Madrid)
+            </p>
+            <button
+              type="button"
+              onClick={async () => {
+                const { addedCount } = await seedMadridHealthCalendar();
+                setCalendarFeedback(
+                  addedCount > 0
+                    ? `Añadidas ${addedCount} citas del calendario de Madrid.`
+                    : 'El calendario de Madrid ya está cargado.'
+                );
+              }}
+              className="min-h-[36px] px-3 rounded-xl bg-[var(--nido-sage-soft)] text-[var(--nido-sage-strong)] text-xs font-semibold"
+            >
+              Cargar calendario Madrid
+            </button>
+          </div>
+
+          <p className="text-[11px] text-[var(--nido-text-muted)]">
+            Confirma las fechas con tu centro de salud. Puedes editar o completar cada cita.
           </p>
+
+          {calendarFeedback && (
+            <div className="rounded-xl bg-[var(--nido-sage-soft)] px-3 py-2 text-xs font-medium text-[var(--nido-sage-strong)] flex items-center justify-between gap-2">
+              <span>{calendarFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setCalendarFeedback(null)}
+                aria-label="Cerrar aviso"
+                className="min-h-[28px] min-w-[28px] flex items-center justify-center"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {appointments.length === 0 ? (
             <p className="text-xs text-[var(--nido-text-muted)]">
-              Sin citas pendientes. Añade revisiones para recibir recordatorio el día anterior.
+              Sin citas pendientes. Pulsa «Cargar calendario Madrid» para generar las revisiones y vacunas según su fecha de nacimiento.
             </p>
           ) : (
             appointments.map((c) => (
               <div
                 key={c.id}
-                className="flex items-center justify-between gap-2 rounded-2xl bg-[var(--nido-bg)] p-3"
+                className="flex items-start justify-between gap-2 rounded-2xl bg-[var(--nido-bg)] p-3"
               >
                 <button
                   type="button"
                   onClick={() => toggleScheduleCompleted(c)}
-                  className="flex items-center gap-3 flex-1 text-left"
+                  className="flex items-start gap-3 flex-1 text-left min-w-0"
                 >
                   <span
-                    className={`w-6 h-6 rounded-lg border flex items-center justify-center shrink-0 ${
+                    className={`mt-0.5 w-6 h-6 rounded-lg border flex items-center justify-center shrink-0 ${
                       c.completed
                         ? 'bg-[var(--nido-sage)] border-[var(--nido-sage)] text-white'
                         : 'border-[var(--nido-border)]'
@@ -433,21 +797,41 @@ export const SaludView: React.FC = () => {
                   >
                     {c.completed && <Check className="w-4 h-4" />}
                   </span>
-                  <div className={c.completed ? 'line-through opacity-60' : ''}>
-                    <p className="text-sm font-semibold">{c.title}</p>
-                    <p className="text-xs text-[var(--nido-text-muted)]">
+                  <div className={`min-w-0 ${c.completed ? 'line-through opacity-60' : ''}`}>
+                    <p className="text-sm font-semibold leading-snug">{c.title}</p>
+                    <p className="text-xs text-[var(--nido-text-muted)] mt-0.5">
                       {c.dateISO ?? ''} {c.timeHHMM ? `· ${c.timeHHMM}` : ''}
+                      {c.category === 'vacuna'
+                        ? ' · Vacuna / inmunización'
+                        : c.category === 'revision'
+                          ? ' · Niño Sano'
+                          : ''}
                     </p>
+                    {c.notes && (
+                      <p className="text-[11px] text-[var(--nido-text-muted)] mt-1 leading-relaxed">
+                        {c.notes}
+                      </p>
+                    )}
                   </div>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => deleteSchedule(c.id)}
-                  aria-label="Eliminar cita"
-                  className="min-h-[40px] min-w-[40px] flex items-center justify-center text-[var(--nido-text-muted)]"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                <div className="flex items-center shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openEditAppointment(c)}
+                    aria-label="Editar cita"
+                    className="min-h-[40px] min-w-[40px] flex items-center justify-center text-[var(--nido-text-muted)]"
+                  >
+                    <Pencil className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => deleteSchedule(c.id)}
+                    aria-label="Eliminar cita"
+                    className="min-h-[40px] min-w-[40px] flex items-center justify-center text-[var(--nido-text-muted)]"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             ))
           )}
@@ -506,6 +890,129 @@ export const SaludView: React.FC = () => {
         )}
       </div>
 
+      {/* TELÉFONOS ÚTILES (AL LADO DE URGENCIAS) */}
+      <div className="rounded-3xl bg-[var(--nido-surface)] border border-[var(--nido-border)] p-5 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Phone className="w-4 h-4 text-[var(--nido-sage)]" />
+            <h3 className="text-base font-semibold">Teléfonos útiles</h3>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (!editingPhones) {
+                setPhoneForm({
+                  pediatra: phones.pediatra ?? '',
+                  centroSalud: phones.centroSalud ?? '',
+                  matrona: phones.matrona ?? '',
+                  urgenciasHospital: phones.urgenciasHospital ?? '',
+                });
+              }
+              setEditingPhones((prev) => !prev);
+            }}
+            className="min-h-[38px] px-3 rounded-xl bg-[var(--nido-surface-muted)] text-xs font-semibold"
+          >
+            {editingPhones ? 'Cancelar' : 'Editar teléfonos'}
+          </button>
+        </div>
+
+        {/* Fixed Emergency Numbers */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <a
+            href="tel:112"
+            className="min-h-[48px] rounded-2xl bg-red-600 text-white px-3.5 py-2.5 flex items-center justify-between gap-2 font-semibold text-xs"
+          >
+            <span>Emergencias (112)</span>
+            <span className="flex items-center gap-1 font-bold tabular-nums">
+              <Phone className="w-3.5 h-3.5" />
+              112
+            </span>
+          </a>
+          <a
+            href="tel:915620420"
+            className="min-h-[48px] rounded-2xl bg-amber-500/15 border border-amber-500/35 text-amber-950 dark:text-amber-100 px-3.5 py-2.5 flex items-center justify-between gap-2 font-semibold text-xs"
+          >
+            <span className="leading-tight">Toxicología (24 h)</span>
+            <span className="flex items-center gap-1 font-bold tabular-nums shrink-0">
+              <Phone className="w-3.5 h-3.5" />
+              91 562 04 20
+            </span>
+          </a>
+        </div>
+
+        {editingPhones ? (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await updateUsefulPhones(phoneForm);
+              setEditingPhones(false);
+            }}
+            className="space-y-2.5 pt-1"
+          >
+            {familyPhoneRows.map((row) => (
+              <div key={row.key}>
+                <label className="block text-[11px] text-[var(--nido-text-muted)] mb-1">
+                  {row.label}
+                </label>
+                <input
+                  type="tel"
+                  value={phoneForm[row.key] ?? ''}
+                  onChange={(e) =>
+                    setPhoneForm((prev) => ({ ...prev, [row.key]: e.target.value }))
+                  }
+                  placeholder={row.placeholder}
+                  className="w-full min-h-[44px] rounded-xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-3 text-sm tabular-nums"
+                />
+              </div>
+            ))}
+            <button
+              type="submit"
+              className="w-full min-h-[46px] rounded-xl bg-[var(--nido-sage)] text-white text-sm font-semibold"
+            >
+              Guardar teléfonos
+            </button>
+          </form>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {familyPhoneRows.map((row) => {
+              const rawVal = phones[row.key]?.trim() ?? '';
+              const telHref = rawVal.replace(/[^\d+]/g, '');
+              return rawVal && telHref ? (
+                <a
+                  key={row.key}
+                  href={`tel:${telHref}`}
+                  className="min-h-[48px] rounded-2xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-3.5 py-2 flex items-center justify-between gap-2 text-xs"
+                >
+                  <span className="font-semibold">{row.label}</span>
+                  <span className="text-[var(--nido-sage-strong)] font-semibold tabular-nums flex items-center gap-1">
+                    <Phone className="w-3.5 h-3.5" />
+                    {rawVal}
+                  </span>
+                </a>
+              ) : (
+                <button
+                  key={row.key}
+                  type="button"
+                  onClick={() => {
+                    setPhoneForm({
+                      pediatra: phones.pediatra ?? '',
+                      centroSalud: phones.centroSalud ?? '',
+                      matrona: phones.matrona ?? '',
+                      urgenciasHospital: phones.urgenciasHospital ?? '',
+                    });
+                    setEditingPhones(true);
+                  }}
+                  className="min-h-[48px] rounded-2xl bg-[var(--nido-bg)]/60 border border-dashed border-[var(--nido-border)] px-3.5 py-2 flex items-center justify-between gap-2 text-xs text-[var(--nido-text-muted)]"
+                >
+                  <span>{row.label}</span>
+                  <span>+ Añadir</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {/* ¿CUÁNDO IR A URGENCIAS? */}
       <div className="rounded-3xl bg-red-500/8 border border-red-500/30 p-5 space-y-3">
         <div className="flex items-center justify-between gap-2">
@@ -515,14 +1022,14 @@ export const SaludView: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={() => setShowEmergencyScreen(!showEmergencyScreen)}
+            onClick={() => setShowEmergencySigns(!showEmergencySigns)}
             className="text-xs font-semibold text-red-700 dark:text-red-300 underline"
           >
-            {showEmergencyScreen ? 'Ocultar lista' : 'Ver señales'}
+            {showEmergencySigns ? 'Ocultar lista' : 'Ver señales'}
           </button>
         </div>
 
-        {(showEmergencyScreen || true) && (
+        {showEmergencySigns && (
           <ul className="space-y-1.5 text-xs text-[var(--nido-text)] leading-relaxed">
             {BABY_EMERGENCY_SIGNS.map((sign, i) => (
               <li key={i}>• {sign}</li>
@@ -542,6 +1049,387 @@ export const SaludView: React.FC = () => {
           Esta app es orientativa y no sustituye la valoración de tu pediatra, matrona o médico. Ante cualquier duda, consulta.
         </p>
       </div>
+
+      {/* MODAL: PREPARAR VISITA AL PEDIATRA */}
+      {showVisitPrep && visitReport && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs pt-[max(0.75rem,env(safe-area-inset-top))]"
+          onClick={() => setShowVisitPrep(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-[var(--nido-surface)] text-[var(--nido-text)] border border-[var(--nido-border)] p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-4 max-h-[calc(100dvh-max(0.75rem,env(safe-area-inset-top))-0.5rem)] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setShowVisitPrep(false)}
+                aria-label="Cerrar"
+                className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[var(--nido-surface-muted)] border border-[var(--nido-border)] text-xs font-semibold flex items-center gap-1 shrink-0"
+              >
+                <X className="w-4 h-4" />
+                <span>Cerrar</span>
+              </button>
+              <div className="min-w-0">
+                <h3 className="text-base font-bold truncate">Resumen para el pediatra</h3>
+                <p className="text-[11px] text-[var(--nido-text-muted)] truncate">
+                  {visitReport.sinceLabel} ({visitReport.daysSpan} d)
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              <div className="rounded-2xl bg-[var(--nido-bg)] p-3">
+                <p className="text-[var(--nido-text-muted)]">Último peso / talla</p>
+                <p className="text-sm font-bold tabular-nums mt-0.5">
+                  {visitReport.latestWeightGrams} g
+                  {visitReport.latestHeightCm ? ` · ${visitReport.latestHeightCm} cm` : ''}
+                </p>
+              </div>
+              <div className="rounded-2xl bg-[var(--nido-bg)] p-3">
+                <p className="text-[var(--nido-text-muted)]">Media de tomas</p>
+                <p className="text-sm font-bold tabular-nums mt-0.5">
+                  {visitReport.avgFeedsPerDay} tomas/día
+                </p>
+              </div>
+              <div className="rounded-2xl bg-[var(--nido-bg)] p-3">
+                <p className="text-[var(--nido-text-muted)]">Media de pañales</p>
+                <p className="text-sm font-bold tabular-nums mt-0.5">
+                  {visitReport.avgWetPerDay} pis · {visitReport.avgPoopPerDay} caca/d
+                </p>
+              </div>
+              <div className="rounded-2xl bg-[var(--nido-bg)] p-3">
+                <p className="text-[var(--nido-text-muted)]">Sueño medio</p>
+                <p className="text-sm font-bold tabular-nums mt-0.5">
+                  {visitReport.avgSleepHoursPerDay} h/día
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-[var(--nido-bg)] p-3.5 space-y-1.5 text-xs">
+              <p className="font-semibold">Temperaturas y medicación</p>
+              <p className="text-[var(--nido-text-muted)]">
+                {visitReport.temperatures.count === 0
+                  ? 'Sin temperaturas registradas en el periodo.'
+                  : `${visitReport.temperatures.count} registros · mín ${visitReport.temperatures.minC} °C · máx ${visitReport.temperatures.maxC} °C · última ${visitReport.temperatures.latestC} °C`}
+              </p>
+              {visitReport.activeMeds.length > 0 && (
+                <ul className="space-y-1 pt-1">
+                  {visitReport.activeMeds.map((m, idx) => (
+                    <li key={idx}>
+                      • <strong>{m.title}</strong>
+                      {m.dosage ? ` (${m.dosage})` : ''}: {m.lastDoseText}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {visitReport.alertsInPeriod.length > 0 && (
+              <div className="rounded-2xl bg-amber-500/12 border border-amber-500/35 p-3.5 space-y-1 text-xs">
+                <p className="font-semibold text-amber-900 dark:text-amber-200">
+                  Alertas registradas
+                </p>
+                {visitReport.alertsInPeriod.map((al, i) => (
+                  <p key={i}>• {al}</p>
+                ))}
+              </div>
+            )}
+
+            <div className="rounded-2xl bg-[var(--nido-bg)] p-3.5 space-y-1.5 text-xs">
+              <p className="font-semibold">
+                Preguntas pendientes ({visitReport.pendingQuestions.length})
+              </p>
+              {visitReport.pendingQuestions.length === 0 ? (
+                <p className="text-[var(--nido-text-muted)]">No hay preguntas pendientes.</p>
+              ) : (
+                visitReport.pendingQuestions.map((q) => (
+                  <button
+                    key={q.id}
+                    type="button"
+                    onClick={() => togglePediatricQuestionAnswered(q)}
+                    className="w-full text-left flex items-start gap-2 py-1"
+                  >
+                    <span className="mt-0.5 w-4 h-4 rounded border border-[var(--nido-border)] shrink-0" />
+                    <span>{q.text}</span>
+                  </button>
+                ))
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => exportPediatricVisitPdf(family, visitReport)}
+                className="min-h-[48px] rounded-2xl bg-[var(--nido-surface-muted)] border border-[var(--nido-border)] font-semibold text-sm flex items-center justify-center gap-2"
+              >
+                <FileDown className="w-4 h-4 text-[var(--nido-sage)]" />
+                Exportar PDF
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowVisitPrep(false);
+                  setVisitDateTime(toDatetimeLocalValue(Date.now()));
+                  setVisitWeightGrams('');
+                  setVisitHeightCm('');
+                  setVisitNotes('');
+                  setShowSaveVisitForm(true);
+                }}
+                className="min-h-[48px] rounded-2xl bg-[var(--nido-sage)] text-white font-semibold text-sm"
+              >
+                Guardar revisión realizada
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: SAVE PEDIATRIC VISIT */}
+      {showSaveVisitForm && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs pt-[max(0.75rem,env(safe-area-inset-top))]"
+          onClick={() => setShowSaveVisitForm(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-[var(--nido-surface)] text-[var(--nido-text)] border border-[var(--nido-border)] p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-4 max-h-[calc(100dvh-max(0.75rem,env(safe-area-inset-top))-0.5rem)] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setShowSaveVisitForm(false)}
+                aria-label="Cerrar"
+                className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[var(--nido-surface-muted)] border border-[var(--nido-border)] text-xs font-semibold flex items-center gap-1 shrink-0"
+              >
+                <X className="w-4 h-4" />
+                <span>Cerrar</span>
+              </button>
+              <h3 className="text-base font-bold truncate">Registrar revisión al pediatra</h3>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const ms = new Date(visitDateTime).getTime() || Date.now();
+                const w = Number(visitWeightGrams);
+                const h = Number(visitHeightCm.replace(',', '.'));
+                setShowSaveVisitForm(false);
+                await savePediatricVisit({
+                  visitAtMs: ms,
+                  ...(Number.isFinite(w) && w >= 400 ? { weightGrams: Math.round(w) } : {}),
+                  ...(Number.isFinite(h) && h >= 20 ? { heightCm: Number(h.toFixed(1)) } : {}),
+                  ...(visitNotes.trim() ? { notes: visitNotes.trim() } : {}),
+                });
+              }}
+              className="space-y-3"
+            >
+              <div>
+                <label className="block text-xs text-[var(--nido-text-muted)] mb-1">
+                  Fecha y hora
+                </label>
+                <input
+                  type="datetime-local"
+                  value={visitDateTime}
+                  onChange={(e) => setVisitDateTime(e.target.value)}
+                  className="w-full min-h-[46px] rounded-xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-3 text-sm"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs text-[var(--nido-text-muted)] mb-1">
+                    Peso (gramos)
+                  </label>
+                  <input
+                    type="number"
+                    min={400}
+                    max={25000}
+                    value={visitWeightGrams}
+                    onChange={(e) => setVisitWeightGrams(e.target.value)}
+                    placeholder="Ej. 3650"
+                    className="w-full min-h-[46px] rounded-xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-3 text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--nido-text-muted)] mb-1">
+                    Talla (cm)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={25}
+                    max={120}
+                    value={visitHeightCm}
+                    onChange={(e) => setVisitHeightCm(e.target.value)}
+                    placeholder="Ej. 52.5"
+                    className="w-full min-h-[46px] rounded-xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-3 text-sm tabular-nums"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--nido-text-muted)] mb-1">
+                  Indicaciones / notas del pediatra
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={1000}
+                  value={visitNotes}
+                  onChange={(e) => setVisitNotes(e.target.value)}
+                  placeholder="Ej. Todo bien, seguir con lactancia a demanda y próxima revisión al mes."
+                  className="w-full rounded-xl bg-[var(--nido-bg)] border border-[var(--nido-border)] p-3 text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full min-h-[50px] rounded-2xl bg-[var(--nido-sage)] text-white font-semibold"
+              >
+                Guardar revisión
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: EDIT APPOINTMENT */}
+      {editingAppt && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs pt-[max(0.75rem,env(safe-area-inset-top))]"
+          onClick={() => setEditingAppt(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-[var(--nido-surface)] text-[var(--nido-text)] border border-[var(--nido-border)] p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-4 max-h-[calc(100dvh-max(0.75rem,env(safe-area-inset-top))-0.5rem)] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setEditingAppt(null)}
+                aria-label="Cerrar"
+                className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[var(--nido-surface-muted)] border border-[var(--nido-border)] text-xs font-semibold flex items-center gap-1 shrink-0"
+              >
+                <X className="w-4 h-4" />
+                <span>Cerrar</span>
+              </button>
+              <h3 className="text-base font-bold truncate">Editar cita</h3>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!editApptTitle.trim()) return;
+                const target = editingAppt;
+                setEditingAppt(null);
+                await updateSchedule(target.id, {
+                  title: editApptTitle.trim(),
+                  dateISO: editApptDate,
+                  timeHHMM: editApptTime,
+                  notes: editApptNotes.trim(),
+                });
+              }}
+              className="space-y-3"
+            >
+              <input
+                type="text"
+                required
+                value={editApptTitle}
+                onChange={(e) => setEditApptTitle(e.target.value)}
+                className="w-full min-h-[46px] rounded-xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-3 text-sm"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="date"
+                  value={editApptDate}
+                  onChange={(e) => setEditApptDate(e.target.value)}
+                  className="w-full min-h-[46px] rounded-xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-3 text-sm"
+                />
+                <input
+                  type="time"
+                  value={editApptTime}
+                  onChange={(e) => setEditApptTime(e.target.value)}
+                  className="w-full min-h-[46px] rounded-xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-3 text-sm"
+                />
+              </div>
+              <textarea
+                rows={3}
+                maxLength={240}
+                value={editApptNotes}
+                onChange={(e) => setEditApptNotes(e.target.value)}
+                placeholder="Notas de la cita"
+                className="w-full rounded-xl bg-[var(--nido-bg)] border border-[var(--nido-border)] p-3 text-xs"
+              />
+              <button
+                type="submit"
+                className="w-full min-h-[50px] rounded-2xl bg-[var(--nido-sage)] text-white font-semibold"
+              >
+                Guardar cambios
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DOUBLE-DOSE WARNING CONFIRMATION */}
+      {pendingEarlyMed && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs pt-[max(0.75rem,env(safe-area-inset-top))]"
+          onClick={() => setPendingEarlyMed(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-[var(--nido-surface)] text-[var(--nido-text)] border border-[var(--nido-border)] p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setPendingEarlyMed(null)}
+                aria-label="Cerrar"
+                className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[var(--nido-surface-muted)] border border-[var(--nido-border)] text-xs font-semibold flex items-center gap-1 shrink-0"
+              >
+                <X className="w-4 h-4" />
+                <span>Cerrar</span>
+              </button>
+              <h3 className="text-base font-bold truncate">Posible doble dosis</h3>
+            </div>
+
+            <div className="rounded-2xl bg-amber-500/12 border border-amber-500/40 p-4 space-y-1.5 text-sm text-amber-950 dark:text-amber-100">
+              <div className="flex items-center gap-2 font-bold">
+                <AlertTriangle className="w-5 h-5 shrink-0 text-amber-600 dark:text-amber-300" />
+                <span>Aún no han pasado {pendingEarlyMed.med.intervalHours} h</span>
+              </div>
+              <p className="text-xs leading-relaxed">
+                Última dosis de <strong>{pendingEarlyMed.med.title}</strong>:{' '}
+                <strong>{formatTimeAgo(pendingEarlyMed.lastDose.timestampMs, nowMs)}</strong> (a las{' '}
+                {formatHHMM(pendingEarlyMed.lastDose.timestampMs)}) · la dio{' '}
+                <strong>
+                  {pendingEarlyMed.lastDose.authorRole === 'mama' ? 'Mamá' : 'Papá'}
+                </strong>
+                .
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setPendingEarlyMed(null)}
+                className="min-h-[50px] rounded-2xl bg-[var(--nido-surface-muted)] font-semibold text-sm"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const target = pendingEarlyMed.med;
+                  setPendingEarlyMed(null);
+                  await logMedicationDose(target);
+                }}
+                className="min-h-[50px] rounded-2xl bg-amber-600 text-white font-semibold text-sm"
+              >
+                Sí, registrar dosis
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

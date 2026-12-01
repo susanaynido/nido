@@ -1,13 +1,19 @@
 import { jsPDF } from 'jspdf';
 import type {
+  ActiveFeedingTimer,
   ActiveSleepTimer,
   CareEvent,
   DeliveryType,
+  FamilyAlert,
   FamilyDoc,
   FeedingTag,
   FeedingType,
   MamaCheckin,
+  ParentRole,
+  PediatricQuestion,
+  PediatricVisit,
   PoopColorId,
+  ScheduleItem,
 } from '@/src/types/nido';
 import { POOP_COLORS } from '@/src/types/nido';
 
@@ -809,3 +815,761 @@ export function exportSevenDayPdf(
 
   doc.save(`Nido_${family.babyName.replace(/\s+/g, '_')}_resumen_7d.pdf`);
 }
+
+export function describeCareEventText(ev: {
+  type: string;
+  details: Record<string, unknown>;
+  notes?: string;
+}): string {
+  switch (ev.type) {
+    case 'feeding': {
+      const mins = Math.max(1, Math.round(Number(ev.details.durationSeconds ?? 0) / 60));
+      const side = ev.details.endedSide === 'izquierdo' ? 'izq.' : 'der.';
+      return `🤱 Pecho (${mins} min · fin ${side})`;
+    }
+    case 'bottle':
+      return `🍼 Biberón ${ev.details.amountMl ?? ''} ml (${
+        ev.details.bottleKind === 'formula' ? 'fórmula' : 'leche materna'
+      })`;
+    case 'pumping':
+      return `💧 Extracción ${ev.details.amountMl ?? ''} ml`;
+    case 'diaper': {
+      const k = ev.details.kind;
+      if (k === 'pis') return '💧 Pañal pis';
+      if (k === 'ambos') return `💧💩 Pis y caca (${ev.details.poopColor ?? ''})`;
+      return `💩 Caca (${ev.details.poopColor ?? ''})`;
+    }
+    case 'sleep': {
+      const secs = Number(ev.details.durationSeconds ?? 0);
+      return `😴 Sueño (${formatDurationCompact(secs)})`;
+    }
+    case 'bath':
+      return '🛁 Baño';
+    case 'umbilical':
+      return ev.details.fallen ? '👶 Cordón caído' : '👶 Revisión cordón';
+    case 'nails':
+      return '✂️ Uñas cortadas';
+    case 'cream':
+      return '🧴 Crema del pañal';
+    case 'temperature':
+      return `🌡️ Temperatura ${ev.details.tempC} °C`;
+    case 'weight':
+      return `⚖️ Peso ${ev.details.weightGrams} g`;
+    case 'jaundice':
+      return '🟡 Piel/ojos amarillos';
+    case 'medication_log': {
+      const title = String(ev.details.title ?? 'Medicación');
+      const dosage = ev.details.dosage ? ` (${ev.details.dosage})` : '';
+      return `💊 ${title}${dosage}`;
+    }
+    case 'note':
+      return `📝 ${ev.notes || ev.details.text || 'Nota'}`;
+    default:
+      return 'Registro';
+  }
+}
+
+export interface MedicationLastDoseInfo {
+  timestampMs: number;
+  authorRole: ParentRole;
+  title: string;
+  dosage?: string;
+}
+
+export function getMedicationLastDose(
+  events: CareEvent[],
+  scheduleId: string,
+  fallbackTitle?: string
+): MedicationLastDoseInfo | null {
+  const normalizedTitle = fallbackTitle?.trim().toLowerCase();
+  let latest: CareEvent | null = null;
+  for (const ev of events) {
+    if (ev.type !== 'medication_log') continue;
+    const matchById = ev.details.scheduleId === scheduleId;
+    const matchByTitle =
+      !ev.details.scheduleId &&
+      normalizedTitle &&
+      String(ev.details.title ?? '').trim().toLowerCase() === normalizedTitle;
+    if (!matchById && !matchByTitle) continue;
+    if (!latest || ev.timestampMs > latest.timestampMs) {
+      latest = ev;
+    }
+  }
+  if (!latest) return null;
+  return {
+    timestampMs: latest.timestampMs,
+    authorRole: latest.authorRole,
+    title: String(latest.details.title ?? fallbackTitle ?? 'Medicación'),
+    dosage: typeof latest.details.dosage === 'string' ? latest.details.dosage : undefined,
+  };
+}
+
+export function formatMedicationLastDoseText(
+  title: string,
+  dose: MedicationLastDoseInfo | null,
+  nowMs = Date.now()
+): string {
+  if (!dose) {
+    return `Sin dosis registradas de ${title}`;
+  }
+  const who = dose.authorRole === 'mama' ? 'Mamá' : 'Papá';
+  return `Última dosis de ${title}: ${formatTimeAgo(dose.timestampMs, nowMs)} · la dio ${who}`;
+}
+
+export interface HandoffSummary {
+  sinceMs: number;
+  sinceHHMM: string;
+  partnerLabel: string;
+  lines: { icon: string; text: string }[];
+  alertBanner?: { severity: 'red' | 'amber'; title: string; message: string };
+  chronologicalItems: {
+    id: string;
+    timestampMs: number;
+    timeHHMM: string;
+    text: string;
+    roleLabel: string;
+    notes?: string;
+  }[];
+}
+
+export function computeHandoffSummary(params: {
+  events: CareEvent[];
+  mamaCheckins: MamaCheckin[];
+  alerts: FamilyAlert[];
+  activeFeedingTimer?: ActiveFeedingTimer | null;
+  activeSleepTimer?: ActiveSleepTimer | null;
+  currentUserUid: string;
+  sinceMs: number;
+  dayOfLife: number;
+  nowMs?: number;
+}): HandoffSummary | null {
+  const {
+    events,
+    mamaCheckins,
+    alerts,
+    activeFeedingTimer,
+    activeSleepTimer,
+    currentUserUid,
+    sinceMs,
+    dayOfLife,
+    nowMs = Date.now(),
+  } = params;
+
+  const partnerEvents = events.filter(
+    (e) => e.authorUid !== currentUserUid && e.timestampMs > sinceMs
+  );
+  const partnerCheckins = mamaCheckins.filter(
+    (c) => c.authorUid !== currentUserUid && !c.isPrivate && c.timestampMs > sinceMs
+  );
+  const partnerFeedTimer =
+    activeFeedingTimer &&
+    activeFeedingTimer.startedByUid !== currentUserUid &&
+    activeFeedingTimer.startedAtMs > sinceMs
+      ? activeFeedingTimer
+      : null;
+  const partnerSleepTimer =
+    activeSleepTimer &&
+    activeSleepTimer.startedByUid !== currentUserUid &&
+    activeSleepTimer.startedAtMs > sinceMs
+      ? activeSleepTimer
+      : null;
+
+  if (
+    partnerEvents.length === 0 &&
+    partnerCheckins.length === 0 &&
+    !partnerFeedTimer &&
+    !partnerSleepTimer
+  ) {
+    return null;
+  }
+
+  const firstRole =
+    partnerEvents[0]?.authorRole ??
+    partnerCheckins[0]?.authorRole ??
+    partnerFeedTimer?.startedByRole ??
+    partnerSleepTimer?.startedByRole;
+  const partnerLabel = firstRole === 'mama' ? 'Mamá' : firstRole === 'papa' ? 'Papá' : 'tu pareja';
+
+  const lines: { icon: string; text: string }[] = [];
+
+  // 1. Feeds (breastfeeding + bottle + active feeding timer)
+  const feeds = partnerEvents
+    .filter((e) => e.type === 'feeding' || e.type === 'bottle')
+    .sort((a, b) => b.timestampMs - a.timestampMs);
+
+  if (partnerFeedTimer) {
+    const side = partnerFeedTimer.currentSide === 'izquierdo' ? 'IZQ' : 'DER';
+    const mins = Math.max(1, Math.floor((nowMs - partnerFeedTimer.startedAtMs) / 60000));
+    lines.push({
+      icon: '🤱',
+      text: `Al pecho ahora (${side}, ${mins} min)${feeds.length ? ` · +${feeds.length} antes` : ''}`,
+    });
+  } else if (feeds.length > 0) {
+    const latest = feeds[0];
+    const ago = formatTimeAgo(latest.timestampMs, nowMs);
+    if (latest.type === 'feeding') {
+      const side = latest.details.endedSide === 'izquierdo' ? 'IZQ' : 'DER';
+      const countWord = feeds.length === 1 ? '1 toma' : `${feeds.length} tomas`;
+      lines.push({
+        icon: '🤱',
+        text: `${countWord} · última pecho ${side} ${ago}`,
+      });
+    } else {
+      const ml = latest.details.amountMl ? `${latest.details.amountMl} ml` : '';
+      const countWord = feeds.length === 1 ? '1 toma' : `${feeds.length} tomas`;
+      lines.push({
+        icon: '🍼',
+        text: `${countWord} · último biberón ${ml} ${ago}`.trim(),
+      });
+    }
+  }
+
+  // 2. Diapers
+  const diapers = partnerEvents.filter((e) => e.type === 'diaper');
+  if (diapers.length > 0) {
+    let pisCount = 0;
+    let cacaCount = 0;
+    for (const d of diapers) {
+      if (d.details.kind === 'pis') pisCount += 1;
+      else if (d.details.kind === 'caca') cacaCount += 1;
+      else if (d.details.kind === 'ambos') {
+        pisCount += 1;
+        cacaCount += 1;
+      }
+    }
+    const detailParts: string[] = [];
+    if (pisCount > 0) detailParts.push(diapers.length === 1 && cacaCount === 0 ? 'pis' : `${pisCount} pis`);
+    if (cacaCount > 0) detailParts.push(diapers.length === 1 && pisCount === 0 ? 'caca' : `${cacaCount} caca`);
+    lines.push({
+      icon: '🧷',
+      text: `${diapers.length} ${diapers.length === 1 ? 'pañal' : 'pañales'} (${detailParts.join(', ')})`,
+    });
+  }
+
+  // 3. Sleep
+  const sleeps = partnerEvents.filter((e) => e.type === 'sleep');
+  if (partnerSleepTimer) {
+    const awakeFor = formatDurationCompact(Math.max(0, Math.floor((nowMs - partnerSleepTimer.startedAtMs) / 1000)));
+    lines.push({
+      icon: '😴',
+      text: `Duerme desde hace ${awakeFor}`,
+    });
+  } else if (sleeps.length > 0) {
+    const totalSecs = sleeps.reduce(
+      (acc, s) => acc + Math.max(0, Math.floor(((s.endTimestampMs ?? s.timestampMs) - s.timestampMs) / 1000)),
+      0
+    );
+    lines.push({
+      icon: '😴',
+      text: `${formatDurationCompact(totalSecs)} de sueño (${sleeps.length} ${sleeps.length === 1 ? 'siesta' : 'siestas'})`,
+    });
+  }
+
+  // 4. Meds / Temperature / Weight / Bath / Mama check-in (only up to 4 lines total)
+  if (lines.length < 4) {
+    const med = partnerEvents.find((e) => e.type === 'medication_log');
+    if (med) {
+      lines.push({
+        icon: '💊',
+        text: `${med.details.title ?? 'Medicación'} ${formatTimeAgo(med.timestampMs, nowMs)}`,
+      });
+    }
+  }
+  if (lines.length < 4) {
+    const temp = partnerEvents.find((e) => e.type === 'temperature');
+    if (temp) {
+      lines.push({
+        icon: '🌡️',
+        text: `Temperatura ${temp.details.tempC} °C (${formatHHMM(temp.timestampMs)})`,
+      });
+    }
+  }
+  if (lines.length < 4 && partnerCheckins.length > 0) {
+    lines.push({
+      icon: '💚',
+      text: 'Check-in diario de Mamá completado',
+    });
+  }
+
+  // First relevant alert during handoff window
+  let alertBanner: HandoffSummary['alertBanner'] | undefined;
+  const unresolvedAlert = alerts.find((a) => !a.resolved && a.createdByUid !== currentUserUid);
+  if (unresolvedAlert) {
+    alertBanner = {
+      severity: unresolvedAlert.severity,
+      title: unresolvedAlert.title,
+      message: unresolvedAlert.message,
+    };
+  } else {
+    for (const ev of partnerEvents) {
+      if (ev.type === 'temperature' && Number(ev.details.tempC ?? 0) >= 38 && dayOfLife < 90) {
+        alertBanner = {
+          severity: 'red',
+          title: `Fiebre de ${ev.details.tempC} °C`,
+          message: 'Temperatura ≥ 38 °C en menor de 3 meses. Requiere valoración urgente.',
+        };
+        break;
+      }
+      if (ev.type === 'diaper' && ev.details.poopColor === 'palido') {
+        alertBanner = {
+          severity: 'red',
+          title: 'Heces pálidas registradas',
+          message: 'Consulta con tu pediatra lo antes posible.',
+        };
+        break;
+      }
+      if (ev.type === 'diaper' && ev.details.poopColor === 'sangre') {
+        alertBanner = {
+          severity: 'amber',
+          title: 'Sangre en el pañal',
+          message: 'Conviene comentarlo con tu pediatra.',
+        };
+        break;
+      }
+      if (ev.type === 'umbilical' && ev.details.infectionSigns) {
+        alertBanner = {
+          severity: 'red',
+          title: 'Signo de alerta en cordón',
+          message: 'Se marcó enrojecimiento o supuración.',
+        };
+        break;
+      }
+    }
+  }
+
+  const chronologicalItems: HandoffSummary['chronologicalItems'] = [
+    ...partnerEvents.map((ev) => ({
+      id: ev.id,
+      timestampMs: ev.timestampMs,
+      timeHHMM: formatHHMM(ev.timestampMs),
+      text: describeCareEventText(ev),
+      roleLabel: ev.authorRole === 'mama' ? 'Mamá' : 'Papá',
+      notes: ev.notes,
+    })),
+    ...partnerCheckins.map((mc) => ({
+      id: mc.id,
+      timestampMs: mc.timestampMs,
+      timeHHMM: formatHHMM(mc.timestampMs),
+      text: `💚 Check-in de Mamá (ánimo ${mc.mood}/5)`,
+      roleLabel: mc.authorRole === 'mama' ? 'Mamá' : 'Papá',
+    })),
+    ...(partnerFeedTimer
+      ? [
+          {
+            id: partnerFeedTimer.id,
+            timestampMs: partnerFeedTimer.startedAtMs,
+            timeHHMM: formatHHMM(partnerFeedTimer.startedAtMs),
+            text: `🤱 Toma en curso (pecho ${partnerFeedTimer.currentSide})`,
+            roleLabel: partnerFeedTimer.startedByRole === 'mama' ? 'Mamá' : 'Papá',
+          },
+        ]
+      : []),
+    ...(partnerSleepTimer
+      ? [
+          {
+            id: partnerSleepTimer.id,
+            timestampMs: partnerSleepTimer.startedAtMs,
+            timeHHMM: formatHHMM(partnerSleepTimer.startedAtMs),
+            text: '😴 Se quedó dormido (en curso)',
+            roleLabel: partnerSleepTimer.startedByRole === 'mama' ? 'Mamá' : 'Papá',
+          },
+        ]
+      : []),
+  ].sort((a, b) => a.timestampMs - b.timestampMs);
+
+  return {
+    sinceMs,
+    sinceHHMM: formatHHMM(sinceMs),
+    partnerLabel,
+    lines: lines.slice(0, 4),
+    alertBanner,
+    chronologicalItems,
+  };
+}
+
+export interface GrowthSpurtStatus {
+  windowKey: string;
+  recentAvg: number;
+  baselineAvg: number;
+}
+
+export function computeGrowthSpurtStatus(
+  events: CareEvent[],
+  dayOfLife: number,
+  nowMs = Date.now()
+): GrowthSpurtStatus | null {
+  if (dayOfLife < 5) return null;
+
+  const countsByKey = new Map<string, number>();
+  for (const ev of events) {
+    if (ev.type !== 'feeding' && ev.type !== 'bottle') continue;
+    const key = getMadridDateKey(ev.timestampMs);
+    countsByKey.set(key, (countsByKey.get(key) ?? 0) + 1);
+  }
+
+  // Days array from oldest (-10) to today (0)
+  const dayKeys: string[] = [];
+  for (let offset = 10; offset >= 0; offset--) {
+    dayKeys.push(getMadridDateKey(nowMs - offset * 24 * 60 * 60 * 1000));
+  }
+  const counts = dayKeys.map((k) => countsByKey.get(k) ?? 0);
+
+  const checkWindow = (idxA: number, idxB: number): GrowthSpurtStatus | null => {
+    const baselineSlice = counts.slice(Math.max(0, idxA - 7), idxA).filter((n) => n > 0);
+    if (baselineSlice.length < 4) return null;
+    const baselineAvg = baselineSlice.reduce((s, n) => s + n, 0) / baselineSlice.length;
+    if (baselineAvg < 4) return null;
+
+    const threshold = Math.max(Math.ceil(baselineAvg * 1.25), Math.round(baselineAvg) + 2);
+    if (counts[idxA] >= threshold && counts[idxB] >= threshold) {
+      return {
+        windowKey: `${dayKeys[idxA]}_${dayKeys[idxB]}`,
+        recentAvg: Number(((counts[idxA] + counts[idxB]) / 2).toFixed(1)),
+        baselineAvg: Number(baselineAvg.toFixed(1)),
+      };
+    }
+    return null;
+  };
+
+  // Check [yesterday, today] first, then [dayBeforeYesterday, yesterday]
+  return checkWindow(9, 10) ?? checkWindow(8, 9);
+}
+
+export interface MadridHealthMilestone {
+  sourceKey: string;
+  category: 'revision' | 'vacuna';
+  title: string;
+  dateISO: string;
+  timeHHMM: string;
+  notes: string;
+}
+
+export function buildMadridHealthCalendar(birthDateTime: string): MadridHealthMilestone[] {
+  const birthMs = new Date(birthDateTime).getTime();
+  const baseMs = Number.isNaN(birthMs) ? Date.now() : birthMs;
+  const addDays = (days: number) => getMadridDateKey(baseMs + days * 24 * 60 * 60 * 1000);
+
+  return [
+    {
+      sourceKey: 'madrid_vrs',
+      category: 'vacuna',
+      title: 'Inmunización VRS (Nirsevimab)',
+      dateISO: addDays(3),
+      timeHHMM: '10:00',
+      notes: 'Campaña otoño-invierno Comunidad de Madrid (octubre-marzo), en hospital o centro de salud.',
+    },
+    {
+      sourceKey: 'madrid_rn_48h',
+      category: 'revision',
+      title: 'Revisión recién nacido (48-72 h tras alta)',
+      dateISO: addDays(5),
+      timeHHMM: '10:00',
+      notes: 'Pediatra / enfermería: peso, lactancia, prueba del talón y cribado neonatal.',
+    },
+    {
+      sourceKey: 'madrid_1m',
+      category: 'revision',
+      title: 'Revisión 1 mes (Niño Sano Madrid)',
+      dateISO: addDays(30),
+      timeHHMM: '10:00',
+      notes: 'Enfermería de pediatría: crecimiento, tomas y desarrollo.',
+    },
+    {
+      sourceKey: 'madrid_2m',
+      category: 'vacuna',
+      title: 'Revisión y vacunas 2 meses (Madrid)',
+      dateISO: addDays(60),
+      timeHHMM: '10:00',
+      notes: 'Pediatra + enfermería · Vacunas: Hexavalente (1ª), Neumococo VNC15 (1ª), Meningococo B (1ª) y Rotavirus oral (1ª).',
+    },
+    {
+      sourceKey: 'madrid_4m',
+      category: 'vacuna',
+      title: 'Revisión y vacunas 4 meses (Madrid)',
+      dateISO: addDays(120),
+      timeHHMM: '10:00',
+      notes: 'Enfermería · Vacunas: Hexavalente (2ª), Neumococo VNC15 (2ª), Meningococo B (2ª), Meningococo C (1ª) y Rotavirus oral (2ª).',
+    },
+    {
+      sourceKey: 'madrid_6m',
+      category: 'revision',
+      title: 'Revisión 6 meses (Niño Sano Madrid)',
+      dateISO: addDays(180),
+      timeHHMM: '10:00',
+      notes: 'Pediatra y enfermería: desarrollo psicomotor e inicio de alimentación complementaria.',
+    },
+    {
+      sourceKey: 'madrid_11m',
+      category: 'vacuna',
+      title: 'Vacunas 11 meses (Madrid)',
+      dateISO: addDays(335),
+      timeHHMM: '10:00',
+      notes: 'Enfermería · Vacunas: Hexavalente (3ª) y Neumococo VNC15 (3ª).',
+    },
+    {
+      sourceKey: 'madrid_12m',
+      category: 'vacuna',
+      title: 'Revisión y vacunas 12 meses (Madrid)',
+      dateISO: addDays(365),
+      timeHHMM: '10:00',
+      notes: 'Pediatra + enfermería · Vacunas: Triple Vírica (1ª), MenACWY (1ª) y Meningococo B (3ª).',
+    },
+  ];
+}
+
+export interface PediatricVisitReportData {
+  sinceMs: number;
+  sinceLabel: string;
+  daysSpan: number;
+  latestWeightGrams: number;
+  latestHeightCm: number | null;
+  avgFeedsPerDay: number;
+  totalFeeds: number;
+  avgWetPerDay: number;
+  avgPoopPerDay: number;
+  avgSleepHoursPerDay: number;
+  temperatures: { count: number; minC: number | null; maxC: number | null; latestC: number | null };
+  activeMeds: { title: string; dosage?: string; lastDoseText: string }[];
+  alertsInPeriod: string[];
+  pendingQuestions: PediatricQuestion[];
+}
+
+export function buildPediatricVisitReport(params: {
+  family: FamilyDoc;
+  events: CareEvent[];
+  schedules: ScheduleItem[];
+  alerts: FamilyAlert[];
+  questions: PediatricQuestion[];
+  visits: PediatricVisit[];
+  nowMs?: number;
+}): PediatricVisitReportData {
+  const { family, events, schedules, alerts, questions, visits, nowMs = Date.now() } = params;
+  const birthMs = new Date(family.birthDateTime).getTime();
+  const validBirthMs = Number.isNaN(birthMs) ? nowMs - 7 * 24 * 60 * 60 * 1000 : birthMs;
+
+  const sortedVisits = [...visits].sort((a, b) => b.visitAtMs - a.visitAtMs);
+  const lastVisit = sortedVisits[0];
+  const sinceMs = lastVisit ? lastVisit.visitAtMs : validBirthMs;
+  const daysSpan = Math.max(1, Math.ceil((nowMs - sinceMs) / (24 * 60 * 60 * 1000)));
+
+  const periodEvents = events.filter((e) => e.timestampMs >= sinceMs && e.timestampMs <= nowMs + 60_000);
+
+  const weights = events
+    .filter((e) => e.type === 'weight' && Number(e.details.weightGrams ?? 0) > 0)
+    .sort((a, b) => b.timestampMs - a.timestampMs);
+  const latestWeightGrams = weights[0]
+    ? Number(weights[0].details.weightGrams)
+    : lastVisit?.weightGrams ?? family.birthWeightGrams;
+  const latestHeightCm = sortedVisits.find((v) => typeof v.heightCm === 'number')?.heightCm ?? null;
+
+  const feeds = periodEvents.filter((e) => e.type === 'feeding' || e.type === 'bottle');
+  const diapers = periodEvents.filter((e) => e.type === 'diaper');
+  let wetCount = 0;
+  let poopCount = 0;
+  for (const d of diapers) {
+    if (d.details.kind === 'pis' || d.details.kind === 'ambos') wetCount += 1;
+    if (d.details.kind === 'caca' || d.details.kind === 'ambos') poopCount += 1;
+  }
+
+  const sleepSecs = periodEvents
+    .filter((e) => e.type === 'sleep')
+    .reduce(
+      (acc, s) =>
+        acc + Math.max(0, Math.floor(((s.endTimestampMs ?? s.timestampMs) - s.timestampMs) / 1000)),
+      0
+    );
+
+  const temps = periodEvents
+    .filter((e) => e.type === 'temperature' && Number.isFinite(Number(e.details.tempC)))
+    .sort((a, b) => b.timestampMs - a.timestampMs);
+  const tempVals = temps.map((t) => Number(t.details.tempC));
+
+  const activeMeds = schedules
+    .filter((s) => s.target === 'bebe' && s.kind !== 'cita' && s.enabled)
+    .map((s) => {
+      const dose = getMedicationLastDose(events, s.id, s.title);
+      return {
+        title: s.title,
+        dosage: s.dosage,
+        lastDoseText: formatMedicationLastDoseText(s.title, dose, nowMs),
+      };
+    });
+
+  const alertsInPeriod: string[] = [];
+  for (const al of alerts) {
+    alertsInPeriod.push(`${al.severity === 'red' ? 'ALERTA' : 'Aviso'}: ${al.title}`);
+  }
+  for (const ev of periodEvents) {
+    if (ev.type === 'temperature' && Number(ev.details.tempC ?? 0) >= 37.8) {
+      alertsInPeriod.push(`Temperatura ${ev.details.tempC} °C (${formatDateES(ev.timestampMs)})`);
+    }
+    if (ev.type === 'diaper' && (ev.details.poopColor === 'palido' || ev.details.poopColor === 'sangre')) {
+      alertsInPeriod.push(`Heces ${ev.details.poopColor} (${formatDateES(ev.timestampMs)})`);
+    }
+  }
+
+  const pendingQuestions = questions.filter((q) => !q.answered);
+
+  return {
+    sinceMs,
+    sinceLabel: lastVisit
+      ? `Desde última revisión (${formatDateES(lastVisit.visitAtMs)})`
+      : `Desde el nacimiento (${formatDateES(validBirthMs)})`,
+    daysSpan,
+    latestWeightGrams,
+    latestHeightCm,
+    avgFeedsPerDay: Number((feeds.length / daysSpan).toFixed(1)),
+    totalFeeds: feeds.length,
+    avgWetPerDay: Number((wetCount / daysSpan).toFixed(1)),
+    avgPoopPerDay: Number((poopCount / daysSpan).toFixed(1)),
+    avgSleepHoursPerDay: Number((sleepSecs / 3600 / daysSpan).toFixed(1)),
+    temperatures: {
+      count: tempVals.length,
+      minC: tempVals.length ? Math.min(...tempVals) : null,
+      maxC: tempVals.length ? Math.max(...tempVals) : null,
+      latestC: tempVals.length ? tempVals[0] : null,
+    },
+    activeMeds,
+    alertsInPeriod: Array.from(new Set(alertsInPeriod)).slice(0, 10),
+    pendingQuestions,
+  };
+}
+
+export function exportPediatricVisitPdf(
+  family: FamilyDoc,
+  report: PediatricVisitReportData
+): void {
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const nowMs = Date.now();
+  const dayOfLife = getDayOfLife(family.birthDateTime, nowMs);
+  let y = 16;
+
+  const ensureSpace = (needed = 12) => {
+    if (y + needed > 280) {
+      doc.addPage();
+      y = 16;
+    }
+  };
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(17);
+  doc.setTextColor(46, 77, 56);
+  doc.text(`Nido · Preparación visita al pediatra`, 15, y);
+  y += 7;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(10);
+  doc.setTextColor(70, 75, 70);
+  doc.text(
+    `Bebé: ${family.babyName} · Día ${dayOfLife} de vida · Periodo: ${report.sinceLabel} (${report.daysSpan} d)`,
+    15,
+    y
+  );
+  y += 5;
+  doc.text(`Generado: ${formatFullDateTimeES(nowMs)}`, 15, y);
+  y += 9;
+
+  const sectionTitle = (t: string) => {
+    ensureSpace(14);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(12);
+    doc.setTextColor(31, 41, 34);
+    doc.text(t, 15, y);
+    y += 6;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10);
+    doc.setTextColor(50, 55, 50);
+  };
+
+  sectionTitle('1. Peso, talla y medias diarias');
+  doc.text(
+    `• Peso nacimiento: ${family.birthWeightGrams} g · Último peso: ${report.latestWeightGrams} g${
+      report.latestHeightCm ? ` · Talla: ${report.latestHeightCm} cm` : ''
+    }`,
+    15,
+    y
+  );
+  y += 6;
+  doc.text(
+    `• Tomas: ${report.avgFeedsPerDay} tomas/día de media (${report.totalFeeds} en total)`,
+    15,
+    y
+  );
+  y += 6;
+  doc.text(
+    `• Pañales: ${report.avgWetPerDay} mojados/día · ${report.avgPoopPerDay} cacas/día`,
+    15,
+    y
+  );
+  y += 6;
+  doc.text(`• Sueño: ${report.avgSleepHoursPerDay} h/día de media`, 15, y);
+  y += 8;
+
+  sectionTitle('2. Temperaturas y medicación');
+  if (report.temperatures.count === 0) {
+    doc.text('• Temperaturas: sin registros en el periodo.', 15, y);
+    y += 6;
+  } else {
+    doc.text(
+      `• Temperaturas (${report.temperatures.count} tomas): mín ${report.temperatures.minC} °C · máx ${report.temperatures.maxC} °C · última ${report.temperatures.latestC} °C`,
+      15,
+      y
+    );
+    y += 6;
+  }
+  if (report.activeMeds.length === 0) {
+    doc.text('• Medicación / suplementos activos: ninguno.', 15, y);
+    y += 6;
+  } else {
+    for (const m of report.activeMeds) {
+      ensureSpace(8);
+      doc.text(
+        `• ${m.title}${m.dosage ? ` (${m.dosage})` : ''} — ${m.lastDoseText}`,
+        15,
+        y,
+        { maxWidth: 180 }
+      );
+      y += 6;
+    }
+  }
+  y += 4;
+
+  if (report.alertsInPeriod.length > 0) {
+    sectionTitle('3. Alertas y avisos registrados');
+    for (const al of report.alertsInPeriod) {
+      ensureSpace(8);
+      doc.text(`• ${al}`, 15, y, { maxWidth: 180 });
+      y += 6;
+    }
+    y += 4;
+  }
+
+  sectionTitle(
+    `${report.alertsInPeriod.length > 0 ? '4' : '3'}. Preguntas para el pediatra`
+  );
+  if (report.pendingQuestions.length === 0) {
+    doc.text('Sin preguntas pendientes anotadas.', 15, y);
+    y += 6;
+  } else {
+    report.pendingQuestions.forEach((q, idx) => {
+      ensureSpace(10);
+      const lines = doc.splitTextToSize(`${idx + 1}. ${q.text}`, 180) as string[];
+      doc.text(lines, 15, y);
+      y += lines.length * 5.5 + 1.5;
+    });
+  }
+
+  y += 8;
+  ensureSpace(12);
+  doc.setFontSize(8.5);
+  doc.setTextColor(110, 115, 110);
+  doc.text(
+    'Nido es una herramienta de apoyo orientativa y no sustituye la valoración clínica profesional.',
+    15,
+    y,
+    { maxWidth: 180 }
+  );
+
+  doc.save(`Nido_${family.babyName.replace(/\s+/g, '_')}_visita_pediatra.pdf`);
+}
+

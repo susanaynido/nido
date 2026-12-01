@@ -50,6 +50,7 @@
         "activeFeedingTimer": { "type": "object" },
         "activeSleepTimer": { "type": "object" },
         "nightMode": { "type": "string", "enum": ["auto", "oscuro", "claro"] },
+        "usefulPhones": { "type": "object" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -76,6 +77,7 @@
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "role": { "type": "string", "enum": ["mama", "papa"] },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "lastSeenAtMs": { "type": "number" },
         "joinedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "role", "displayName", "joinedAt"]
@@ -163,6 +165,10 @@
         "timeHHMM": { "type": "string", "maxLength": 10 },
         "dateISO": { "type": "string", "maxLength": 30 },
         "dosage": { "type": "string", "maxLength": 80 },
+        "intervalHours": { "type": "number" },
+        "category": { "type": "string", "enum": ["general", "revision", "vacuna"] },
+        "notes": { "type": "string", "maxLength": 300 },
+        "sourceKey": { "type": "string", "maxLength": 60 },
         "enabled": { "type": "boolean" },
         "completed": { "type": "boolean" },
         "lastTakenDateKey": { "type": "string", "maxLength": 16 },
@@ -171,6 +177,37 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["target", "kind", "title", "enabled", "authorUid", "createdAt", "updatedAt"]
+    },
+    "PediatricQuestion": {
+      "title": "PediatricQuestion",
+      "description": "Pregunta anotada para la próxima visita al pediatra.",
+      "type": "object",
+      "properties": {
+        "text": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "answered": { "type": "boolean" },
+        "answeredAtMs": { "type": "number" },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorRole": { "type": "string", "enum": ["mama", "papa"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["text", "answered", "authorUid", "authorRole", "createdAt", "updatedAt"]
+    },
+    "PediatricVisit": {
+      "title": "PediatricVisit",
+      "description": "Registro de revisión pediátrica realizada (peso, talla y notas).",
+      "type": "object",
+      "properties": {
+        "visitAtMs": { "type": "number" },
+        "weightGrams": { "type": "number" },
+        "heightCm": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorRole": { "type": "string", "enum": ["mama", "papa"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["visitAtMs", "authorUid", "authorRole", "createdAt", "updatedAt"]
     },
     "FamilyAlert": {
       "title": "FamilyAlert",
@@ -278,6 +315,14 @@
     "/families/{familyId}/medicalReports/{reportId}/pages/{pageId}": {
       "schema": { "$ref": "#/entities/MedicalReportPage" },
       "description": "Páginas individuales comprimidas (< 700 KB) de cada informe médico."
+    },
+    "/families/{familyId}/pediatricQuestions/{questionId}": {
+      "schema": { "$ref": "#/entities/PediatricQuestion" },
+      "description": "Dudas y preguntas para comentar en la próxima revisión pediátrica."
+    },
+    "/families/{familyId}/pediatricVisits/{visitId}": {
+      "schema": { "$ref": "#/entities/PediatricVisit" },
+      "description": "Resumen histórico de revisiones pediátricas con peso, talla y notas."
     }
   }
 }

@@ -119,6 +119,13 @@ export interface ActiveSleepTimer {
   startedByRole: ParentRole;
 }
 
+export interface UsefulPhones {
+  pediatra?: string;
+  centroSalud?: string;
+  matrona?: string;
+  urgenciasHospital?: string;
+}
+
 export interface FamilyDoc {
   id: string;
   babyName: string;
@@ -136,6 +143,7 @@ export interface FamilyDoc {
   activeFeedingTimer?: ActiveFeedingTimer | null;
   activeSleepTimer?: ActiveSleepTimer | null;
   nightMode?: NightModePref;
+  usefulPhones?: UsefulPhones;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -144,6 +152,7 @@ export interface FamilyMember {
   uid: string;
   role: ParentRole;
   displayName: string;
+  lastSeenAtMs?: number;
   joinedAt?: unknown;
 }
 
@@ -222,10 +231,37 @@ export interface ScheduleItem {
   timeHHMM?: string;
   dateISO?: string;
   dosage?: string;
+  intervalHours?: number;
+  category?: 'general' | 'revision' | 'vacuna';
+  notes?: string;
+  sourceKey?: string;
   enabled: boolean;
   completed?: boolean;
   lastTakenDateKey?: string;
   authorUid: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PediatricQuestion {
+  id: string;
+  text: string;
+  answered: boolean;
+  answeredAtMs?: number;
+  authorUid: string;
+  authorRole: ParentRole;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PediatricVisit {
+  id: string;
+  visitAtMs: number;
+  weightGrams?: number;
+  heightCm?: number;
+  notes?: string;
+  authorUid: string;
+  authorRole: ParentRole;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

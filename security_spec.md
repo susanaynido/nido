@@ -23,4 +23,6 @@
 12. Cambio de `authorUid` o `createdAt` al actualizar un evento existente → `PERMISSION_DENIED`.
 13. Lectura o creación de informe médico (`/families/fam1/medicalReports/{id}`) o de una página (`/pages/{pageId}`) por un usuario externo a `memberUids` → `PERMISSION_DENIED`.
 14. Página de informe médico con `imageDataUrl` > 920000 bytes o `pageCount` > 20 → `PERMISSION_DENIED`.
+15. Usuario externo a `memberUids` intentando leer, crear o borrar preguntas o visitas pediátricas (`/families/fam1/pediatricQuestions/{id}` o `/pediatricVisits/{id}`) → `PERMISSION_DENIED`.
+16. Creación de pregunta pediátrica con texto > 400 caracteres o visita con `weightGrams` fuera de rango o campo fantasma → `PERMISSION_DENIED`.
 
