@@ -532,8 +532,10 @@ export function compute24hSummary(
   const sleepStatus: TrafficLevel = 'green';
   const sleepStatusLabel = 'Horas registradas';
 
-  // Umbilical > 21 days (infection signs persist via alerts collection until resolved)
-  const cordFallen = events.some((e) => e.type === 'umbilical' && e.details.fallen === true);
+  // Umbilical > 21 days (persists via family.cordFallenAtMs so 14-day window never loses it)
+  const cordFallen =
+    (typeof family.cordFallenAtMs === 'number' && family.cordFallenAtMs > 0) ||
+    events.some((e) => e.type === 'umbilical' && e.details.fallen === true);
   if (!cordFallen && dayOfLife > 21) {
     clinicalNotices.push({
       id: 'cord-late',
@@ -846,7 +848,8 @@ export interface MedicationLastDoseInfo {
 export function getMedicationLastDose(
   events: CareEvent[],
   scheduleId: string,
-  fallbackTitle?: string
+  fallbackTitle?: string,
+  schedule?: ScheduleItem
 ): MedicationLastDoseInfo | null {
   const normalizedTitle = fallbackTitle?.trim().toLowerCase();
   let latest: CareEvent | null = null;
@@ -862,7 +865,17 @@ export function getMedicationLastDose(
       latest = ev;
     }
   }
-  if (!latest) return null;
+  if (!latest) {
+    if (typeof schedule?.lastTakenAtMs === 'number' && schedule.lastTakenAtMs > 0) {
+      return {
+        timestampMs: schedule.lastTakenAtMs,
+        authorRole: schedule.lastTakenByRole ?? 'mama',
+        title: schedule.title || fallbackTitle || 'Medicación',
+        dosage: schedule.dosage,
+      };
+    }
+    return null;
+  }
   return {
     timestampMs: latest.timestampMs,
     authorRole: latest.authorRole,
@@ -1380,7 +1393,7 @@ export function buildPediatricVisitReport(params: {
   const activeMeds = schedules
     .filter((s) => s.target === 'bebe' && s.kind !== 'cita' && s.enabled)
     .map((s) => {
-      const dose = getMedicationLastDose(events, s.id, s.title);
+      const dose = getMedicationLastDose(events, s.id, s.title, s);
       return {
         title: s.title,
         dosage: s.dosage,

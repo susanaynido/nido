@@ -291,6 +291,8 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [dismissedSpurtKey, setDismissedSpurtKey] = useState<string | null>(null);
   const lastNotifiedRef = useRef<Record<string, number>>({});
   const hasPendingHandoffRef = useRef(false);
+  const cordBackfilledRef = useRef<Set<string>>(new Set());
+  const medsBackfilledRef = useRef<Set<string>>(new Set());
 
   // Live 1-second clock for running timers & status text
   useEffect(() => {
@@ -603,6 +605,90 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!family) return null;
     return computeSleepWindowStatus(events, family.activeSleepTimer, dayOfLife, nowMs);
   }, [events, family, dayOfLife, nowMs]);
+
+  // One-time legacy backfill for families created before cordFallenAtMs / lastTakenAtMs existed
+  useEffect(() => {
+    if (!family || family.cordFallenAtMs !== undefined) return;
+    if (cordBackfilledRef.current.has(family.id)) return;
+
+    const inWindowFallen = events
+      .filter((e) => e.type === 'umbilical' && e.details?.fallen === true && e.timestampMs > 0)
+      .sort((a, b) => b.timestampMs - a.timestampMs)[0];
+
+    if (inWindowFallen) {
+      cordBackfilledRef.current.add(family.id);
+      void updateDoc(doc(db, 'families', family.id), {
+        cordFallenAtMs: inWindowFallen.timestampMs,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      return;
+    }
+
+    if (dayOfLife >= 14) {
+      cordBackfilledRef.current.add(family.id);
+      void getDocs(
+        query(collection(db, 'families', family.id, 'events'), where('type', '==', 'umbilical'))
+      )
+        .then((snap) => {
+          let latestMs: number | null = null;
+          for (const d of snap.docs) {
+            const ev = d.data() as Omit<CareEvent, 'id'>;
+            if (ev.details?.fallen === true && typeof ev.timestampMs === 'number' && ev.timestampMs > 0) {
+              if (latestMs === null || ev.timestampMs > latestMs) latestMs = ev.timestampMs;
+            }
+          }
+          return updateDoc(doc(db, 'families', family.id), {
+            cordFallenAtMs: latestMs,
+            updatedAt: serverTimestamp(),
+          });
+        })
+        .catch(() => {});
+    }
+  }, [family, events, dayOfLife]);
+
+  useEffect(() => {
+    if (!family) return;
+    if (medsBackfilledRef.current.has(family.id)) return;
+    const needingBackfill = schedules.filter(
+      (s) =>
+        s.target === 'bebe' &&
+        s.kind !== 'cita' &&
+        s.lastTakenAtMs === undefined &&
+        Boolean(s.lastTakenDateKey)
+    );
+    if (needingBackfill.length === 0) return;
+
+    medsBackfilledRef.current.add(family.id);
+    void getDocs(
+      query(collection(db, 'families', family.id, 'events'), where('type', '==', 'medication_log'))
+    )
+      .then((snap) => {
+        const medLogs = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<CareEvent, 'id'>) }))
+          .sort((a, b) => b.timestampMs - a.timestampMs);
+        const batch = writeBatch(db);
+        let hasUpdates = false;
+        for (const s of needingBackfill) {
+          const normalizedTitle = s.title.trim().toLowerCase();
+          const match = medLogs.find(
+            (ev) =>
+              ev.details?.scheduleId === s.id ||
+              (!ev.details?.scheduleId &&
+                String(ev.details?.title ?? '').trim().toLowerCase() === normalizedTitle)
+          );
+          if (match) {
+            batch.update(doc(db, 'families', family.id, 'schedules', s.id), {
+              lastTakenAtMs: match.timestampMs,
+              lastTakenByRole: match.authorRole,
+              updatedAt: serverTimestamp(),
+            });
+            hasUpdates = true;
+          }
+        }
+        if (hasUpdates) return batch.commit();
+      })
+      .catch(() => {});
+  }, [family, schedules]);
 
   const myRole: ParentRole = useMemo(() => {
     if (profile?.role) return profile.role;
@@ -968,6 +1054,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         memberUids: [user.uid],
         lastBreastUsed: 'derecho',
         lastPoopColor: 'meconio',
+        cordFallenAtMs: null,
         activeFeedingTimer: null,
         activeSleepTimer: null,
         nightMode: 'auto',
@@ -1169,6 +1256,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         'hadEpisiotomyOrTear',
         'lastBreastUsed',
         'lastPoopColor',
+        'cordFallenAtMs',
         'nightMode',
         'usefulPhones',
       ];
@@ -1307,6 +1395,10 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         famPatch.lastPoopColor = options.lastPoopColor;
         shouldUpdateFam = true;
       }
+      if (type === 'umbilical' && Boolean(details.fallen)) {
+        famPatch.cordFallenAtMs = Math.max(family.cordFallenAtMs ?? 0, ts);
+        shouldUpdateFam = true;
+      }
       if (shouldUpdateFam) {
         batch.update(doc(db, 'families', family.id), famPatch);
       }
@@ -1377,10 +1469,93 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [user, family, myRole, dayOfLife, acknowledgeHandoff]
   );
 
+  const syncCordFallenFromEvents = useCallback(async (familyId: string) => {
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'families', familyId, 'events'), where('type', '==', 'umbilical'))
+      );
+      let latestFallenMs: number | null = null;
+      for (const d of snap.docs) {
+        const data = d.data() as Omit<CareEvent, 'id'>;
+        if (
+          data.details?.fallen === true &&
+          typeof data.timestampMs === 'number' &&
+          data.timestampMs > 0
+        ) {
+          if (latestFallenMs === null || data.timestampMs > latestFallenMs) {
+            latestFallenMs = data.timestampMs;
+          }
+        }
+      }
+      await updateDoc(doc(db, 'families', familyId), {
+        cordFallenAtMs: latestFallenMs,
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // Non-fatal if offline; local events still reflect edits
+    }
+  }, []);
+
+  const syncMedicationScheduleFromEvents = useCallback(
+    async (familyId: string, scheduleId?: string, fallbackTitle?: string) => {
+      const targetSchedule =
+        schedules.find((s) => s.id === scheduleId) ??
+        (fallbackTitle
+          ? schedules.find(
+              (s) => s.title.trim().toLowerCase() === fallbackTitle.trim().toLowerCase()
+            )
+          : undefined);
+      if (!targetSchedule) return;
+
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, 'families', familyId, 'events'),
+            where('type', '==', 'medication_log')
+          )
+        );
+        const normalizedTitle = targetSchedule.title.trim().toLowerCase();
+        let latest: CareEvent | null = null;
+        for (const d of snap.docs) {
+          const data = { id: d.id, ...(d.data() as Omit<CareEvent, 'id'>) };
+          const matchById = data.details?.scheduleId === targetSchedule.id;
+          const matchByTitle =
+            !data.details?.scheduleId &&
+            String(data.details?.title ?? '').trim().toLowerCase() === normalizedTitle;
+          if (!matchById && !matchByTitle) continue;
+          if (!latest || data.timestampMs > latest.timestampMs) {
+            latest = data;
+          }
+        }
+        await updateDoc(doc(db, 'families', familyId, 'schedules', targetSchedule.id), {
+          lastTakenAtMs: latest ? latest.timestampMs : null,
+          lastTakenByRole: latest ? latest.authorRole : null,
+          lastTakenDateKey: latest ? getMadridDateKey(latest.timestampMs) : '',
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Non-fatal if offline or schedule was already removed
+      }
+    },
+    [schedules]
+  );
+
   const updateCareEvent = useCallback(
     async (eventId: string, patch: Partial<CareEvent>) => {
       if (!family) return;
       const evRef = doc(db, 'families', family.id, 'events', eventId);
+      let existingEv = events.find((e) => e.id === eventId) ?? null;
+      if (!existingEv) {
+        try {
+          const snap = await getDoc(evRef);
+          if (snap.exists()) {
+            existingEv = { id: snap.id, ...(snap.data() as Omit<CareEvent, 'id'>) };
+          }
+        } catch {
+          // Proceed with update
+        }
+      }
+
       const allowed: Record<string, unknown> = { updatedAt: serverTimestamp() };
       if (patch.type !== undefined) allowed.type = patch.type;
       if (patch.timestampMs !== undefined) allowed.timestampMs = patch.timestampMs;
@@ -1398,15 +1573,40 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}/events/${eventId}`);
       }
+
+      const effectiveType = patch.type ?? existingEv?.type;
+      if (effectiveType === 'umbilical') {
+        await syncCordFallenFromEvents(family.id);
+      } else if (effectiveType === 'medication_log') {
+        const mergedDetails = patch.details ?? existingEv?.details;
+        await syncMedicationScheduleFromEvents(
+          family.id,
+          typeof mergedDetails?.scheduleId === 'string' ? mergedDetails.scheduleId : undefined,
+          typeof mergedDetails?.title === 'string' ? mergedDetails.title : undefined
+        );
+      }
     },
-    [family]
+    [family, events, syncCordFallenFromEvents, syncMedicationScheduleFromEvents]
   );
 
   const deleteCareEvent = useCallback(
     async (eventId: string) => {
       if (!family) return;
+      const evRef = doc(db, 'families', family.id, 'events', eventId);
+      let existingEv = events.find((e) => e.id === eventId) ?? null;
+      if (!existingEv) {
+        try {
+          const snap = await getDoc(evRef);
+          if (snap.exists()) {
+            existingEv = { id: snap.id, ...(snap.data() as Omit<CareEvent, 'id'>) };
+          }
+        } catch {
+          // Proceed with delete
+        }
+      }
+
       try {
-        await deleteDoc(doc(db, 'families', family.id, 'events', eventId));
+        await deleteDoc(evRef);
         setLastEventMutation((prev) => ({
           seq: (prev?.seq ?? 0) + 1,
           id: eventId,
@@ -1415,8 +1615,20 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, `families/${family.id}/events/${eventId}`);
       }
+
+      if (existingEv?.type === 'umbilical') {
+        await syncCordFallenFromEvents(family.id);
+      } else if (existingEv?.type === 'medication_log') {
+        await syncMedicationScheduleFromEvents(
+          family.id,
+          typeof existingEv.details?.scheduleId === 'string'
+            ? existingEv.details.scheduleId
+            : undefined,
+          typeof existingEv.details?.title === 'string' ? existingEv.details.title : undefined
+        );
+      }
     },
-    [family]
+    [family, events, syncCordFallenFromEvents, syncMedicationScheduleFromEvents]
   );
 
   const undoToastEvent = useCallback(async () => {
@@ -1783,6 +1995,8 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       });
       batch.update(doc(db, 'families', family.id, 'schedules', schedule.id), {
         lastTakenDateKey: todayKey,
+        lastTakenAtMs: timestampMs,
+        lastTakenByRole: myRole,
         updatedAt: serverTimestamp(),
       });
       try {
@@ -2318,6 +2532,9 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         deliveryType: family.deliveryType,
         hadEpisiotomyOrTear: family.hadEpisiotomyOrTear,
         nightMode: family.nightMode ?? 'auto',
+        ...(typeof family.cordFallenAtMs === 'number' && family.cordFallenAtMs > 0
+          ? { cordFallenAtMs: family.cordFallenAtMs }
+          : {}),
         ...(family.usefulPhones ? { usefulPhones: family.usefulPhones } : {}),
       },
       events: allEvents.map((e) => ({
@@ -2361,6 +2578,10 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         enabled: s.enabled,
         ...(s.completed !== undefined ? { completed: s.completed } : {}),
         ...(s.lastTakenDateKey ? { lastTakenDateKey: s.lastTakenDateKey } : {}),
+        ...(typeof s.lastTakenAtMs === 'number' && s.lastTakenAtMs > 0
+          ? { lastTakenAtMs: s.lastTakenAtMs }
+          : {}),
+        ...(s.lastTakenByRole ? { lastTakenByRole: s.lastTakenByRole } : {}),
       })),
       pediatricQuestions: pediatricQuestions.map((q) => ({
         text: q.text,
@@ -2500,6 +2721,14 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         'note',
       ]);
 
+      let importedCordFallenMs: number | null = null;
+      if (parsed.babyConfig && typeof parsed.babyConfig === 'object') {
+        const cfg = parsed.babyConfig as Record<string, unknown>;
+        if (typeof cfg.cordFallenAtMs === 'number' && cfg.cordFallenAtMs > 0) {
+          importedCordFallenMs = cfg.cordFallenAtMs;
+        }
+      }
+
       if (Array.isArray(parsed.events)) {
         for (const item of parsed.events) {
           if (!item || typeof item !== 'object') continue;
@@ -2513,7 +2742,15 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
               ? ev.endTimestampMs
               : undefined;
           const notes = typeof ev.notes === 'string' && ev.notes.trim() ? ev.notes.trim().slice(0, 500) : undefined;
-          const details = ev.details && typeof ev.details === 'object' ? ev.details : {};
+          const details =
+            ev.details && typeof ev.details === 'object'
+              ? (ev.details as Record<string, unknown>)
+              : {};
+          if (ev.type === 'umbilical' && details.fallen === true) {
+            if (importedCordFallenMs === null || ev.timestampMs > importedCordFallenMs) {
+              importedCordFallenMs = ev.timestampMs;
+            }
+          }
           ops.push((b) =>
             b.set(doc(db, 'families', family.id, 'events', id), {
               type: ev.type,
@@ -2529,6 +2766,16 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
           );
           importedCount += 1;
         }
+      }
+
+      if (importedCordFallenMs !== null) {
+        const finalCordMs = Math.max(family.cordFallenAtMs ?? 0, importedCordFallenMs);
+        ops.push((b) =>
+          b.update(doc(db, 'families', family.id), {
+            cordFallenAtMs: finalCordMs,
+            updatedAt: serverTimestamp(),
+          })
+        );
       }
 
       if (Array.isArray(parsed.mamaCheckins)) {
@@ -2632,6 +2879,12 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
               ...(typeof sc.completed === 'boolean' ? { completed: sc.completed } : {}),
               ...(typeof sc.lastTakenDateKey === 'string'
                 ? { lastTakenDateKey: sc.lastTakenDateKey.slice(0, 16) }
+                : {}),
+              ...(typeof sc.lastTakenAtMs === 'number' && sc.lastTakenAtMs > 0
+                ? { lastTakenAtMs: sc.lastTakenAtMs }
+                : {}),
+              ...(sc.lastTakenByRole === 'mama' || sc.lastTakenByRole === 'papa'
+                ? { lastTakenByRole: sc.lastTakenByRole }
                 : {}),
               authorUid: user.uid,
               createdAt: serverTimestamp(),
@@ -2799,6 +3052,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         activeSleepTimer: null,
         lastBreastUsed: 'derecho',
         lastPoopColor: 'meconio',
+        cordFallenAtMs: null,
         updatedAt: serverTimestamp(),
       })
     );

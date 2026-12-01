@@ -179,12 +179,13 @@ export const SaludView: React.FC = () => {
 
   const mergedVisitEvents = useMemo(() => {
     const map = new Map<string, CareEvent>();
+    for (const e of archiveWeights) map.set(e.id, e);
     if (visitPeriodEvents) {
       for (const e of visitPeriodEvents) map.set(e.id, e);
     }
     for (const e of events) map.set(e.id, e);
     return Array.from(map.values()).sort((a, b) => b.timestampMs - a.timestampMs);
-  }, [visitPeriodEvents, events]);
+  }, [archiveWeights, visitPeriodEvents, events]);
 
   const mergedVisitAlerts = useMemo(() => {
     const map = new Map<string, FamilyAlert>();
@@ -265,7 +266,7 @@ export const SaludView: React.FC = () => {
   ];
 
   const handleAttemptMedicationDose = async (med: ScheduleItem) => {
-    const lastDose = getMedicationLastDose(events, med.id, med.title);
+    const lastDose = getMedicationLastDose(events, med.id, med.title, med);
     if (
       med.intervalHours &&
       med.intervalHours > 0 &&
@@ -775,7 +776,7 @@ export const SaludView: React.FC = () => {
               Suplementos y medicación diaria
             </p>
             {babyMeds.map((m) => {
-              const lastDose = getMedicationLastDose(events, m.id, m.title);
+              const lastDose = getMedicationLastDose(events, m.id, m.title, m);
               return (
                 <div
                   key={m.id}

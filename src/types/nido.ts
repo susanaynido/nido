@@ -140,6 +140,7 @@ export interface FamilyDoc {
   memberUids: string[];
   lastBreastUsed?: BreastSide;
   lastPoopColor?: PoopColorId;
+  cordFallenAtMs?: number | null;
   activeFeedingTimer?: ActiveFeedingTimer | null;
   activeSleepTimer?: ActiveSleepTimer | null;
   nightMode?: NightModePref;
@@ -238,6 +239,8 @@ export interface ScheduleItem {
   enabled: boolean;
   completed?: boolean;
   lastTakenDateKey?: string;
+  lastTakenAtMs?: number | null;
+  lastTakenByRole?: ParentRole | null;
   authorUid: string;
   createdAt?: unknown;
   updatedAt?: unknown;

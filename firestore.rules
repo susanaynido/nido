@@ -85,7 +85,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'babyName', 'birthDateTime', 'birthWeightGrams', 'gestationalWeeks',
           'feedingType', 'deliveryType', 'hadEpisiotomyOrTear', 'inviteCode',
-          'createdBy', 'memberUids', 'lastBreastUsed', 'lastPoopColor',
+          'createdBy', 'memberUids', 'lastBreastUsed', 'lastPoopColor', 'cordFallenAtMs',
           'activeFeedingTimer', 'activeSleepTimer', 'nightMode', 'usefulPhones',
           'createdAt', 'updatedAt'
         ])
@@ -103,6 +103,7 @@ service cloud.firestore {
         && (data.memberUids.size() == 1 || (data.memberUids[1] is string && isValidId(data.memberUids[1])))
         && (!('lastBreastUsed' in data) || data.lastBreastUsed in ['izquierdo', 'derecho'])
         && (!('lastPoopColor' in data) || (data.lastPoopColor is string && data.lastPoopColor.size() <= 40))
+        && (!('cordFallenAtMs' in data) || data.cordFallenAtMs == null || (data.cordFallenAtMs is number && data.cordFallenAtMs > 0))
         && (!('activeFeedingTimer' in data) || data.activeFeedingTimer == null || data.activeFeedingTimer is map)
         && (!('activeSleepTimer' in data) || data.activeSleepTimer == null || data.activeSleepTimer is map)
         && (!('nightMode' in data) || data.nightMode in ['auto', 'oscuro', 'claro'])
@@ -175,7 +176,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'target', 'kind', 'title', 'timeHHMM', 'dateISO', 'dosage',
           'intervalHours', 'category', 'notes', 'sourceKey',
-          'enabled', 'completed', 'lastTakenDateKey', 'authorUid', 'createdAt', 'updatedAt'
+          'enabled', 'completed', 'lastTakenDateKey', 'lastTakenAtMs', 'lastTakenByRole',
+          'authorUid', 'createdAt', 'updatedAt'
         ])
         && data.target in ['bebe', 'mama']
         && data.kind in ['medicacion', 'suplemento', 'cita']
@@ -190,6 +192,8 @@ service cloud.firestore {
         && data.enabled is bool
         && (!('completed' in data) || data.completed is bool)
         && (!('lastTakenDateKey' in data) || (data.lastTakenDateKey is string && data.lastTakenDateKey.size() <= 16))
+        && (!('lastTakenAtMs' in data) || data.lastTakenAtMs == null || (data.lastTakenAtMs is number && data.lastTakenAtMs > 0))
+        && (!('lastTakenByRole' in data) || data.lastTakenByRole == null || isValidRole(data.lastTakenByRole))
         && isValidId(data.authorUid)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -346,7 +350,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'babyName', 'birthDateTime', 'birthWeightGrams', 'gestationalWeeks',
             'feedingType', 'deliveryType', 'hadEpisiotomyOrTear',
-            'lastBreastUsed', 'lastPoopColor',
+            'lastBreastUsed', 'lastPoopColor', 'cordFallenAtMs',
             'activeFeedingTimer', 'activeSleepTimer', 'nightMode', 'usefulPhones', 'updatedAt'
           ])
         )
@@ -477,7 +481,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'target', 'kind', 'title', 'timeHHMM', 'dateISO', 'dosage',
             'intervalHours', 'category', 'notes', 'sourceKey',
-            'enabled', 'completed', 'lastTakenDateKey', 'updatedAt'
+            'enabled', 'completed', 'lastTakenDateKey', 'lastTakenAtMs', 'lastTakenByRole', 'updatedAt'
           ])
           && isFamilyMember(familyId);
         allow delete: if isVerified() && isValidId(familyId) && isValidId(scheduleId) && isFamilyMember(familyId);

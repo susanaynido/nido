@@ -47,6 +47,7 @@
         "memberUids": { "type": "array" },
         "lastBreastUsed": { "type": "string", "enum": ["izquierdo", "derecho"] },
         "lastPoopColor": { "type": "string", "maxLength": 40 },
+        "cordFallenAtMs": { "type": "number" },
         "activeFeedingTimer": { "type": "object" },
         "activeSleepTimer": { "type": "object" },
         "nightMode": { "type": "string", "enum": ["auto", "oscuro", "claro"] },
@@ -172,6 +173,8 @@
         "enabled": { "type": "boolean" },
         "completed": { "type": "boolean" },
         "lastTakenDateKey": { "type": "string", "maxLength": 16 },
+        "lastTakenAtMs": { "type": "number" },
+        "lastTakenByRole": { "type": "string", "enum": ["mama", "papa"] },
         "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

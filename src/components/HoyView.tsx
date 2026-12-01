@@ -245,14 +245,14 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
   const primaryActiveMed =
     activeMedications.find((s) => s.target === 'bebe') ?? activeMedications[0] ?? null;
   const primaryMedLastDose = primaryActiveMed
-    ? getMedicationLastDose(events, primaryActiveMed.id, primaryActiveMed.title)
+    ? getMedicationLastDose(events, primaryActiveMed.id, primaryActiveMed.title, primaryActiveMed)
     : null;
   const activeMedsAndSupps = schedules.filter(
     (s) => (s.kind === 'medicacion' || s.kind === 'suplemento') && s.enabled
   );
 
   const handleAttemptMedicationDose = async (med: ScheduleItem) => {
-    const lastDose = getMedicationLastDose(events, med.id, med.title);
+    const lastDose = getMedicationLastDose(events, med.id, med.title, med);
     if (
       med.intervalHours &&
       med.intervalHours > 0 &&
@@ -1715,7 +1715,7 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
               </p>
             ) : (
               activeMedsAndSupps.map((m) => {
-                const dose = getMedicationLastDose(events, m.id, m.title);
+                const dose = getMedicationLastDose(events, m.id, m.title, m);
                 return (
                   <button
                     key={m.id}

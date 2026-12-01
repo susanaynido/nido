@@ -25,6 +25,8 @@ export const EventEditModal: React.FC = () => {
   const [amountMl, setAmountMl] = useState('');
   const [tempC, setTempC] = useState('');
   const [weightGrams, setWeightGrams] = useState('');
+  const [cordFallen, setCordFallen] = useState(false);
+  const [cordInfection, setCordInfection] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -48,6 +50,8 @@ export const EventEditModal: React.FC = () => {
         ? String(editingEvent.details.weightGrams)
         : ''
     );
+    setCordFallen(Boolean(editingEvent.details.fallen));
+    setCordInfection(Boolean(editingEvent.details.infectionSigns));
   }, [editingEvent]);
 
   if (!editingEvent) return null;
@@ -87,6 +91,10 @@ export const EventEditModal: React.FC = () => {
       }
       if (editingEvent.type === 'weight' && weightGrams) {
         nextDetails.weightGrams = Number(weightGrams);
+      }
+      if (editingEvent.type === 'umbilical') {
+        nextDetails.fallen = cordFallen;
+        nextDetails.infectionSigns = cordInfection;
       }
 
       await updateCareEvent(editingEvent.id, {
@@ -311,6 +319,29 @@ export const EventEditModal: React.FC = () => {
                 onChange={(e) => setWeightGrams(e.target.value)}
                 className="w-full min-h-[46px] rounded-2xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-3.5 text-base tabular-nums"
               />
+            </div>
+          )}
+
+          {editingEvent.type === 'umbilical' && (
+            <div className="space-y-2.5">
+              <label className="flex items-center justify-between min-h-[46px] rounded-2xl bg-[var(--nido-bg)] px-3.5 cursor-pointer">
+                <span className="text-sm">El cordón ya se ha caído</span>
+                <input
+                  type="checkbox"
+                  checked={cordFallen}
+                  onChange={(e) => setCordFallen(e.target.checked)}
+                  className="w-5 h-5 accent-[var(--nido-sage)]"
+                />
+              </label>
+              <label className="flex items-center justify-between min-h-[46px] rounded-2xl bg-[var(--nido-bg)] px-3.5 cursor-pointer">
+                <span className="text-sm">Enrojecimiento, mal olor o supuración</span>
+                <input
+                  type="checkbox"
+                  checked={cordInfection}
+                  onChange={(e) => setCordInfection(e.target.checked)}
+                  className="w-5 h-5 accent-red-600"
+                />
+              </label>
             </div>
           )}
 
