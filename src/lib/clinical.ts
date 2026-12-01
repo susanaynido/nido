@@ -433,21 +433,17 @@ export function compute24hSummary(
   // Clinical notices
   const clinicalNotices: Summary24h['clinicalNotices'] = [];
 
-  // Check pale stool / blood / late meconium / urates
+  // Check pale stool (handled persistently via alerts collection) / blood / late meconium / urates
   const latestDiapers = events
     .filter((e) => e.type === 'diaper')
     .sort((a, b) => b.timestampMs - a.timestampMs)
     .slice(0, 10);
 
+  let hasRecentPaleStool = false;
   for (const d of latestDiapers) {
     const color = d.details.poopColor as PoopColorId | undefined;
     if (color === 'palido' && d.timestampMs >= cutoff24h) {
-      clinicalNotices.push({
-        id: `pale-${d.id}`,
-        severity: 'red',
-        title: 'Heces muy pálidas, blancas o grises',
-        message: 'Consulta con tu pediatra lo antes posible para valoración.',
-      });
+      hasRecentPaleStool = true;
       break;
     }
     if (color === 'sangre' && d.timestampMs >= cutoff24h) {
@@ -520,7 +516,7 @@ export function compute24hSummary(
   // Diaper status
   let diaperStatus: TrafficLevel = 'green';
   let diaperStatusLabel = 'Adecuado para su día';
-  if (clinicalNotices.some((n) => n.severity === 'red' && n.id.startsWith('pale'))) {
+  if (hasRecentPaleStool) {
     diaperStatus = 'red';
     diaperStatusLabel = 'Signo de alerta en heces';
   } else if (
@@ -532,42 +528,13 @@ export function compute24hSummary(
     diaperStatusLabel = 'Por debajo de referencia';
   }
 
-  // Sleep status
-  const sleepHours = sleepTotalSeconds / 3600;
-  let sleepStatus: TrafficLevel = 'green';
-  let sleepStatusLabel = 'Dentro de lo habitual';
-  if (dayOfLife >= 2 && sleepHours < 11) {
-    sleepStatus = 'amber';
-    sleepStatusLabel = 'Sueño algo bajo hoy';
-  }
+  // Sleep summary stays strictly neutral (families rarely log 100% of naps)
+  const sleepStatus: TrafficLevel = 'green';
+  const sleepStatusLabel = 'Horas registradas';
 
-  // Latest temperature >= 38°C in baby < 90 days
-  const latestTemp = events
-    .filter((e) => e.type === 'temperature' && e.timestampMs >= cutoff24h)
-    .sort((a, b) => b.timestampMs - a.timestampMs)[0];
-  if (latestTemp && Number(latestTemp.details.tempC ?? 0) >= 38 && dayOfLife < 90) {
-    clinicalNotices.unshift({
-      id: `fever-${latestTemp.id}`,
-      severity: 'red',
-      title: `Fiebre de ${latestTemp.details.tempC} °C en menor de 3 meses`,
-      message: 'Acude a urgencias de inmediato. En bebés menores de 3 meses la fiebre ≥ 38 °C requiere valoración urgente.',
-      emergency112: true,
-    });
-  }
-
-  // Umbilical > 21 days or infection signs
+  // Umbilical > 21 days (infection signs persist via alerts collection until resolved)
   const cordFallen = events.some((e) => e.type === 'umbilical' && e.details.fallen === true);
-  const cordInfection = events.some(
-    (e) => e.type === 'umbilical' && e.timestampMs >= nowMs - 72 * 3600 * 1000 && Boolean(e.details.infectionSigns)
-  );
-  if (cordInfection) {
-    clinicalNotices.push({
-      id: 'cord-infection',
-      severity: 'red',
-      title: 'Signos en el cordón umbilical',
-      message: 'Se marcó enrojecimiento, mal olor o supuración. Consulta con tu pediatra o matrona.',
-    });
-  } else if (!cordFallen && dayOfLife > 21) {
+  if (!cordFallen && dayOfLife > 21) {
     clinicalNotices.push({
       id: 'cord-late',
       severity: 'amber',
@@ -938,6 +905,8 @@ export function computeHandoffSummary(params: {
   alerts: FamilyAlert[];
   activeFeedingTimer?: ActiveFeedingTimer | null;
   activeSleepTimer?: ActiveSleepTimer | null;
+  lastBreastUsed?: 'izquierdo' | 'derecho';
+  feedingType?: FeedingType;
   currentUserUid: string;
   sinceMs: number;
   dayOfLife: number;
@@ -949,6 +918,8 @@ export function computeHandoffSummary(params: {
     alerts,
     activeFeedingTimer,
     activeSleepTimer,
+    lastBreastUsed,
+    feedingType,
     currentUserUid,
     sinceMs,
     dayOfLife,
@@ -992,36 +963,55 @@ export function computeHandoffSummary(params: {
 
   const lines: { icon: string; text: string }[] = [];
 
-  // 1. Feeds (breastfeeding + bottle + active feeding timer)
-  const feeds = partnerEvents
+  // 1. Feeds: always indicate the real latest feed (regardless of who logged it) + next breast side
+  const partnerFeeds = partnerEvents
+    .filter((e) => e.type === 'feeding' || e.type === 'bottle')
+    .sort((a, b) => b.timestampMs - a.timestampMs);
+  const allFeeds = events
     .filter((e) => e.type === 'feeding' || e.type === 'bottle')
     .sort((a, b) => b.timestampMs - a.timestampMs);
 
+  const realLatestFeed = allFeeds[0] ?? null;
+  const latestEndedSide =
+    realLatestFeed?.type === 'feeding' &&
+    (realLatestFeed.details.endedSide === 'izquierdo' || realLatestFeed.details.endedSide === 'derecho')
+      ? (realLatestFeed.details.endedSide as 'izquierdo' | 'derecho')
+      : lastBreastUsed;
+  const nextBreastLabel = latestEndedSide === 'izquierdo' ? 'DER' : 'IZQ';
+  const showNextBreast = feedingType !== 'formula';
+
   if (partnerFeedTimer) {
     const side = partnerFeedTimer.currentSide === 'izquierdo' ? 'IZQ' : 'DER';
+    const nextAfterTimer = partnerFeedTimer.currentSide === 'izquierdo' ? 'DER' : 'IZQ';
     const mins = Math.max(1, Math.floor((nowMs - partnerFeedTimer.startedAtMs) / 60000));
     lines.push({
       icon: '🤱',
-      text: `Al pecho ahora (${side}, ${mins} min)${feeds.length ? ` · +${feeds.length} antes` : ''}`,
+      text: `Al pecho ahora (${side}, ${mins} min)${partnerFeeds.length ? ` · +${partnerFeeds.length} antes` : ''}${showNextBreast ? ` · luego toca pecho ${nextAfterTimer}` : ''}`,
     });
-  } else if (feeds.length > 0) {
-    const latest = feeds[0];
-    const ago = formatTimeAgo(latest.timestampMs, nowMs);
-    if (latest.type === 'feeding') {
-      const side = latest.details.endedSide === 'izquierdo' ? 'IZQ' : 'DER';
-      const countWord = feeds.length === 1 ? '1 toma' : `${feeds.length} tomas`;
+  } else if (realLatestFeed) {
+    const ago = formatTimeAgo(realLatestFeed.timestampMs, nowMs);
+    const partnerPrefix =
+      partnerFeeds.length > 0
+        ? `${partnerFeeds.length === 1 ? '1 toma' : `${partnerFeeds.length} tomas`} · última `
+        : 'Última toma: ';
+    if (realLatestFeed.type === 'feeding') {
+      const side = realLatestFeed.details.endedSide === 'izquierdo' ? 'IZQ' : 'DER';
       lines.push({
         icon: '🤱',
-        text: `${countWord} · última pecho ${side} ${ago}`,
+        text: `${partnerPrefix}pecho ${side} ${ago}${showNextBreast ? ` · toca pecho ${nextBreastLabel}` : ''}`,
       });
     } else {
-      const ml = latest.details.amountMl ? `${latest.details.amountMl} ml` : '';
-      const countWord = feeds.length === 1 ? '1 toma' : `${feeds.length} tomas`;
+      const ml = realLatestFeed.details.amountMl ? `${realLatestFeed.details.amountMl} ml` : '';
       lines.push({
         icon: '🍼',
-        text: `${countWord} · último biberón ${ml} ${ago}`.trim(),
+        text: `${partnerPrefix}biberón ${ml} ${ago}${showNextBreast ? ` · toca pecho ${nextBreastLabel}` : ''}`.replace(/\s+/g, ' ').trim(),
       });
     }
+  } else if (showNextBreast) {
+    lines.push({
+      icon: '🤱',
+      text: `Sin tomas aún · toca pecho ${nextBreastLabel}`,
+    });
   }
 
   // 2. Diapers
@@ -1248,15 +1238,18 @@ export function buildMadridHealthCalendar(birthDateTime: string): MadridHealthMi
   const birthMs = new Date(birthDateTime).getTime();
   const baseMs = Number.isNaN(birthMs) ? Date.now() : birthMs;
   const addDays = (days: number) => getMadridDateKey(baseMs + days * 24 * 60 * 60 * 1000);
+  const madridVaxNote =
+    'Consulta en tu centro de salud qué vacunas corresponden según el calendario vigente de la Comunidad de Madrid.';
 
   return [
     {
       sourceKey: 'madrid_vrs',
       category: 'vacuna',
-      title: 'Inmunización VRS (Nirsevimab)',
-      dateISO: addDays(3),
+      title: 'Inmunización frente al VRS',
+      dateISO: addDays(0),
       timeHHMM: '10:00',
-      notes: 'Campaña otoño-invierno Comunidad de Madrid (octubre-marzo), en hospital o centro de salud.',
+      notes:
+        'Inmunización frente al VRS: normalmente se administra al nacer, en el hospital (temporada octubre-marzo). Confírmalo antes del alta.',
     },
     {
       sourceKey: 'madrid_rn_48h',
@@ -1269,7 +1262,7 @@ export function buildMadridHealthCalendar(birthDateTime: string): MadridHealthMi
     {
       sourceKey: 'madrid_1m',
       category: 'revision',
-      title: 'Revisión 1 mes (Niño Sano Madrid)',
+      title: 'Revisión del 1.er mes (Niño Sano)',
       dateISO: addDays(30),
       timeHHMM: '10:00',
       notes: 'Enfermería de pediatría: crecimiento, tomas y desarrollo.',
@@ -1277,42 +1270,42 @@ export function buildMadridHealthCalendar(birthDateTime: string): MadridHealthMi
     {
       sourceKey: 'madrid_2m',
       category: 'vacuna',
-      title: 'Revisión y vacunas 2 meses (Madrid)',
+      title: 'Revisión y vacunas de los 2 meses',
       dateISO: addDays(60),
       timeHHMM: '10:00',
-      notes: 'Pediatra + enfermería · Vacunas: Hexavalente (1ª), Neumococo VNC15 (1ª), Meningococo B (1ª) y Rotavirus oral (1ª).',
+      notes: madridVaxNote,
     },
     {
       sourceKey: 'madrid_4m',
       category: 'vacuna',
-      title: 'Revisión y vacunas 4 meses (Madrid)',
+      title: 'Revisión y vacunas de los 4 meses',
       dateISO: addDays(120),
       timeHHMM: '10:00',
-      notes: 'Enfermería · Vacunas: Hexavalente (2ª), Neumococo VNC15 (2ª), Meningococo B (2ª), Meningococo C (1ª) y Rotavirus oral (2ª).',
+      notes: madridVaxNote,
     },
     {
       sourceKey: 'madrid_6m',
       category: 'revision',
-      title: 'Revisión 6 meses (Niño Sano Madrid)',
+      title: 'Revisión de los 6 meses (Niño Sano)',
       dateISO: addDays(180),
       timeHHMM: '10:00',
-      notes: 'Pediatra y enfermería: desarrollo psicomotor e inicio de alimentación complementaria.',
+      notes: `Pediatra y enfermería: desarrollo e inicio de alimentación complementaria. ${madridVaxNote}`,
     },
     {
       sourceKey: 'madrid_11m',
       category: 'vacuna',
-      title: 'Vacunas 11 meses (Madrid)',
+      title: 'Revisión y vacunas de los 11 meses',
       dateISO: addDays(335),
       timeHHMM: '10:00',
-      notes: 'Enfermería · Vacunas: Hexavalente (3ª) y Neumococo VNC15 (3ª).',
+      notes: madridVaxNote,
     },
     {
       sourceKey: 'madrid_12m',
       category: 'vacuna',
-      title: 'Revisión y vacunas 12 meses (Madrid)',
+      title: 'Revisión y vacunas de los 12 meses',
       dateISO: addDays(365),
       timeHHMM: '10:00',
-      notes: 'Pediatra + enfermería · Vacunas: Triple Vírica (1ª), MenACWY (1ª) y Meningococo B (3ª).',
+      notes: madridVaxNote,
     },
   ];
 }
@@ -1395,13 +1388,33 @@ export function buildPediatricVisitReport(params: {
       };
     });
 
+  const getCreatedAtMs = (raw: unknown): number | null => {
+    if (!raw) return null;
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (typeof raw === 'string') {
+      const parsed = Date.parse(raw);
+      return Number.isNaN(parsed) ? null : parsed;
+    }
+    if (typeof raw === 'object') {
+      const obj = raw as { toMillis?: () => number; seconds?: number };
+      if (typeof obj.toMillis === 'function') return obj.toMillis();
+      if (typeof obj.seconds === 'number') return obj.seconds * 1000;
+    }
+    return null;
+  };
+
   const alertsInPeriod: string[] = [];
   for (const al of alerts) {
+    const alMs = getCreatedAtMs(al.createdAt);
+    if (alMs === null || alMs < sinceMs || alMs > nowMs + 60_000) continue;
     alertsInPeriod.push(`${al.severity === 'red' ? 'ALERTA' : 'Aviso'}: ${al.title}`);
   }
   for (const ev of periodEvents) {
     if (ev.type === 'temperature' && Number(ev.details.tempC ?? 0) >= 37.8) {
       alertsInPeriod.push(`Temperatura ${ev.details.tempC} °C (${formatDateES(ev.timestampMs)})`);
+    }
+    if (ev.type === 'temperature' && Number(ev.details.tempC ?? 0) > 0 && Number(ev.details.tempC ?? 0) < 36) {
+      alertsInPeriod.push(`Temperatura baja ${ev.details.tempC} °C (${formatDateES(ev.timestampMs)})`);
     }
     if (ev.type === 'diaper' && (ev.details.poopColor === 'palido' || ev.details.poopColor === 'sangre')) {
       alertsInPeriod.push(`Heces ${ev.details.poopColor} (${formatDateES(ev.timestampMs)})`);

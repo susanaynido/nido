@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
@@ -35,6 +35,8 @@ import {
 } from '@/src/lib/clinical';
 import {
   BABY_EMERGENCY_SIGNS,
+  type CareEvent,
+  type FamilyAlert,
   type ScheduleItem,
   type UsefulPhones,
 } from '@/src/types/nido';
@@ -46,6 +48,11 @@ export const SaludView: React.FC = () => {
     dayOfLife,
     nowMs,
     events,
+    eventsWindowStartMs,
+    lastEventMutation,
+    fetchEventsInRange,
+    fetchWeightEvents,
+    fetchAlertsSince,
     alerts,
     milkStash,
     updateMilkStashStatus,
@@ -114,11 +121,49 @@ export const SaludView: React.FC = () => {
   const [editingPhones, setEditingPhones] = useState(false);
   const [phoneForm, setPhoneForm] = useState<UsefulPhones>({});
 
+  // On-demand full weight history & visit-prep period fetch
+  const [archiveWeights, setArchiveWeights] = useState<CareEvent[]>([]);
+  const [visitPeriodEvents, setVisitPeriodEvents] = useState<CareEvent[] | null>(null);
+  const [visitPeriodAlerts, setVisitPeriodAlerts] = useState<FamilyAlert[] | null>(null);
+  const [loadingVisitData, setLoadingVisitData] = useState(false);
+
+  useEffect(() => {
+    if (!family) return;
+    let cancelled = false;
+    void fetchWeightEvents()
+      .then((list) => {
+        if (!cancelled) setArchiveWeights(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [family, fetchWeightEvents]);
+
+  useEffect(() => {
+    if (!lastEventMutation) return;
+    setArchiveWeights((prev) => {
+      if (lastEventMutation.deleted) {
+        return prev.filter((e) => e.id !== lastEventMutation.id);
+      }
+      if (lastEventMutation.updatedPatch) {
+        return prev.map((e) =>
+          e.id === lastEventMutation.id ? { ...e, ...lastEventMutation.updatedPatch } : e
+        );
+      }
+      return prev;
+    });
+  }, [lastEventMutation]);
+
   const weightPoints = useMemo(() => {
     if (!family) return [];
     const birthMs = new Date(family.birthDateTime).getTime();
-    const logged = events
-      .filter((e) => e.type === 'weight')
+    const map = new Map<string, CareEvent>();
+    for (const e of archiveWeights) map.set(e.id, e);
+    for (const e of events) {
+      if (e.type === 'weight') map.set(e.id, e);
+    }
+    const logged = Array.from(map.values())
       .map((e) => ({
         id: e.id,
         ms: e.timestampMs,
@@ -130,20 +175,38 @@ export const SaludView: React.FC = () => {
       ...logged,
     ].sort((a, b) => a.ms - b.ms);
     return all;
-  }, [family, events]);
+  }, [family, archiveWeights, events]);
+
+  const mergedVisitEvents = useMemo(() => {
+    const map = new Map<string, CareEvent>();
+    if (visitPeriodEvents) {
+      for (const e of visitPeriodEvents) map.set(e.id, e);
+    }
+    for (const e of events) map.set(e.id, e);
+    return Array.from(map.values()).sort((a, b) => b.timestampMs - a.timestampMs);
+  }, [visitPeriodEvents, events]);
+
+  const mergedVisitAlerts = useMemo(() => {
+    const map = new Map<string, FamilyAlert>();
+    if (visitPeriodAlerts) {
+      for (const a of visitPeriodAlerts) map.set(a.id, a);
+    }
+    for (const a of alerts) map.set(a.id, a);
+    return Array.from(map.values());
+  }, [visitPeriodAlerts, alerts]);
 
   const visitReport = useMemo(() => {
     if (!family) return null;
     return buildPediatricVisitReport({
       family,
-      events,
+      events: mergedVisitEvents,
       schedules,
-      alerts,
+      alerts: mergedVisitAlerts,
       questions: pediatricQuestions,
       visits: pediatricVisits,
       nowMs,
     });
-  }, [family, events, schedules, alerts, pediatricQuestions, pediatricVisits, nowMs]);
+  }, [family, mergedVisitEvents, schedules, mergedVisitAlerts, pediatricQuestions, pediatricVisits, nowMs]);
 
   if (!family) return null;
 
@@ -157,6 +220,28 @@ export const SaludView: React.FC = () => {
   const latestTemp = events.find((e) => e.type === 'temperature');
   const tempVal = latestTemp ? Number(latestTemp.details.tempC ?? 0) : null;
   const feverEmergency = tempVal !== null && tempVal >= 38 && dayOfLife < 90;
+  const lowTempWarning = tempVal !== null && tempVal > 0 && tempVal < 36 && dayOfLife < 90;
+
+  const handleOpenVisitPrep = async () => {
+    setShowVisitPrep(true);
+    const sorted = [...pediatricVisits].sort((a, b) => b.visitAtMs - a.visitAtMs);
+    const birthMs = new Date(family.birthDateTime).getTime();
+    const sinceMs = sorted[0]?.visitAtMs ?? (Number.isNaN(birthMs) ? Date.now() - 14 * 86400_000 : birthMs);
+    const needEvents = sinceMs < eventsWindowStartMs;
+    const needAlerts = sinceMs < Date.now() - 30 * 24 * 60 * 60 * 1000;
+    if (!needEvents && !needAlerts) return;
+    setLoadingVisitData(true);
+    try {
+      const [evRes, alRes] = await Promise.all([
+        needEvents ? fetchEventsInRange(sinceMs, Date.now() + 60_000) : Promise.resolve(null),
+        needAlerts ? fetchAlertsSince(sinceMs) : Promise.resolve(null),
+      ]);
+      if (evRes) setVisitPeriodEvents(evRes);
+      if (alRes) setVisitPeriodAlerts(alRes);
+    } finally {
+      setLoadingVisitData(false);
+    }
+  };
 
   const availableMilk = milkStash.filter((m) => m.status === 'disponible');
   const babyMeds = schedules.filter((s) => s.target === 'bebe' && s.kind !== 'cita');
@@ -241,7 +326,7 @@ export const SaludView: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={() => setShowVisitPrep(true)}
+            onClick={() => void handleOpenVisitPrep()}
             className="min-h-[42px] px-3.5 rounded-xl bg-[var(--nido-sage)] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 active:scale-[0.98]"
           >
             <ClipboardList className="w-4 h-4" />
@@ -462,6 +547,11 @@ export const SaludView: React.FC = () => {
             <p className="text-xs text-[var(--nido-text-muted)]">
               Última: <strong className="tabular-nums">{String(latestTemp.details.tempC)} °C</strong> ({formatDateES(latestTemp.timestampMs)})
             </p>
+          )}
+          {lowTempWarning && (
+            <div className="rounded-2xl bg-amber-500/12 border border-amber-500/40 p-3 text-xs font-semibold text-amber-900 dark:text-amber-200 leading-relaxed">
+              Temperatura baja. Abrígalo, haz piel con piel y vuelve a medirla en 30 min; si sigue baja o lo ves decaído, consulta.
+            </div>
           )}
           <form
             onSubmit={async (e) => {
@@ -1073,7 +1163,9 @@ export const SaludView: React.FC = () => {
               <div className="min-w-0">
                 <h3 className="text-base font-bold truncate">Resumen para el pediatra</h3>
                 <p className="text-[11px] text-[var(--nido-text-muted)] truncate">
-                  {visitReport.sinceLabel} ({visitReport.daysSpan} d)
+                  {loadingVisitData
+                    ? 'Cargando registros anteriores del periodo...'
+                    : `${visitReport.sinceLabel} (${visitReport.daysSpan} d)`}
                 </p>
               </div>
             </div>

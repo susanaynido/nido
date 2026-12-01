@@ -19,9 +19,11 @@ import {
   getDoc,
   getDocs,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   where,
   writeBatch,
@@ -113,6 +115,16 @@ interface NidoContextValue {
   familyLoading: boolean;
   members: FamilyMember[];
   events: CareEvent[];
+  eventsWindowStartMs: number;
+  lastEventMutation: {
+    seq: number;
+    id: string;
+    deleted?: boolean;
+    updatedPatch?: Partial<CareEvent>;
+  } | null;
+  fetchEventsInRange: (startMs: number, endMs?: number) => Promise<CareEvent[]>;
+  fetchWeightEvents: () => Promise<CareEvent[]>;
+  fetchAlertsSince: (sinceMs: number) => Promise<FamilyAlert[]>;
   mamaCheckins: MamaCheckin[];
   milkStash: MilkStashItem[];
   schedules: ScheduleItem[];
@@ -223,8 +235,8 @@ interface NidoContextValue {
   downloadAllReportsZip: () => Promise<{ count: number }>;
 
   // Backup & Test Mode Reset
-  exportBackupJson: () => void;
-  exportEventsCsv: () => void;
+  exportBackupJson: () => Promise<void>;
+  exportEventsCsv: () => Promise<void>;
   importBackupJson: (rawJson: string) => Promise<{ importedCount: number }>;
   clearAllTestData: () => Promise<{ deletedCount: number; partnerCheckinsRemaining: number }>;
 }
@@ -263,6 +275,15 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [pediatricVisits, setPediatricVisits] = useState<PediatricVisit[]>([]);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [eventsWindowStartMs, setEventsWindowStartMs] = useState(
+    () => Date.now() - 14 * 24 * 60 * 60 * 1000
+  );
+  const [lastEventMutation, setLastEventMutation] = useState<{
+    seq: number;
+    id: string;
+    deleted?: boolean;
+    updatedPatch?: Partial<CareEvent>;
+  } | null>(null);
   const [toast, setToast] = useState<UndoToastState | null>(null);
   const [editingEvent, setEditingEvent] = useState<CareEvent | null>(null);
   const [dismissedReminderIds, setDismissedReminderIds] = useState<string[]>([]);
@@ -384,6 +405,10 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
 
+    const cutoff14dMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
+    const cutoff30dMs = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    setEventsWindowStartMs(cutoff14dMs);
+
     const famRef = doc(db, 'families', activeFamilyId);
     const unsubFam = onSnapshot(
       famRef,
@@ -406,8 +431,13 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       (err) => handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/members`)
     );
 
-    const unsubEvents = onSnapshot(
+    const eventsQuery = query(
       collection(db, 'families', activeFamilyId, 'events'),
+      where('timestampMs', '>=', cutoff14dMs),
+      orderBy('timestampMs', 'desc')
+    );
+    const unsubEvents = onSnapshot(
+      eventsQuery,
       (snap) => {
         const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CareEvent, 'id'>) }));
         list.sort((a, b) => b.timestampMs - a.timestampMs);
@@ -457,12 +487,35 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       (err) => handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/schedules`)
     );
 
-    const unsubAlerts = onSnapshot(
-      collection(db, 'families', activeFamilyId, 'alerts'),
+    // Alerts: real-time listener loads ONLY unresolved alerts OR alerts from the last 30 days
+    let unresolvedAlertsList: FamilyAlert[] = [];
+    let recentAlertsList: FamilyAlert[] = [];
+    const syncMergedAlerts = () => {
+      const map = new Map<string, FamilyAlert>();
+      for (const a of recentAlertsList) map.set(a.id, a);
+      for (const a of unresolvedAlertsList) map.set(a.id, a);
+      setAlerts(Array.from(map.values()));
+    };
+    const alertsCol = collection(db, 'families', activeFamilyId, 'alerts');
+    const unsubUnresolvedAlerts = onSnapshot(
+      query(alertsCol, where('resolved', '==', false)),
       (snap) => {
-        setAlerts(
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyAlert, 'id'>) }))
-        );
+        unresolvedAlertsList = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<FamilyAlert, 'id'>),
+        }));
+        syncMergedAlerts();
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/alerts`)
+    );
+    const unsubRecentAlerts = onSnapshot(
+      query(alertsCol, where('createdAt', '>=', Timestamp.fromMillis(cutoff30dMs))),
+      (snap) => {
+        recentAlertsList = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<FamilyAlert, 'id'>),
+        }));
+        syncMergedAlerts();
       },
       (err) => handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/alerts`)
     );
@@ -521,7 +574,8 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       unsubMyCheckins();
       unsubMilk();
       unsubSchedules();
-      unsubAlerts();
+      unsubUnresolvedAlerts();
+      unsubRecentAlerts();
       unsubMedicalReports();
       unsubPediatricQuestions();
       unsubPediatricVisits();
@@ -615,6 +669,8 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       alerts,
       activeFeedingTimer: family.activeFeedingTimer,
       activeSleepTimer: family.activeSleepTimer,
+      lastBreastUsed: family.lastBreastUsed,
+      feedingType: family.feedingType,
       currentUserUid: user.uid,
       sinceMs: handoffAnchorMs,
       dayOfLife,
@@ -1255,7 +1311,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         batch.update(doc(db, 'families', family.id), famPatch);
       }
 
-      // Automatic shared red alerts for both mobile devices
+      // Automatic shared persistent alerts for both mobile devices
       const alertRefs: { severity: 'red' | 'amber'; title: string; message: string }[] = [];
       if (type === 'diaper' && details.poopColor === 'palido') {
         alertRefs.push({
@@ -1264,11 +1320,28 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
           message: 'Se ha registrado un pañal con heces muy pálidas. Consulta con tu pediatra lo antes posible.',
         });
       }
-      if (type === 'temperature' && Number(details.tempC ?? 0) >= 38 && dayOfLife < 90) {
+      if (type === 'temperature') {
+        const tVal = Number(details.tempC ?? 0);
+        if (tVal >= 38 && dayOfLife < 90) {
+          alertRefs.push({
+            severity: 'red',
+            title: `Fiebre de ${details.tempC} °C en menor de 3 meses`,
+            message: 'Acude a urgencias de inmediato. En bebés menores de 3 meses la fiebre ≥ 38 °C requiere valoración urgente.',
+          });
+        } else if (tVal > 0 && tVal < 36 && dayOfLife < 90) {
+          alertRefs.push({
+            severity: 'amber',
+            title: `Temperatura baja (${details.tempC} °C)`,
+            message:
+              'Temperatura baja. Abrígalo, haz piel con piel y vuelve a medirla en 30 min; si sigue baja o lo ves decaído, consulta.',
+          });
+        }
+      }
+      if (type === 'umbilical' && Boolean(details.infectionSigns)) {
         alertRefs.push({
           severity: 'red',
-          title: `Fiebre de ${details.tempC} °C en recién nacido`,
-          message: 'Temperatura ≥ 38 °C en bebé menor de 3 meses. Acude a urgencias (112).',
+          title: 'Signos en el cordón umbilical',
+          message: 'Se marcó enrojecimiento, mal olor o supuración. Consulta con tu pediatra o matrona.',
         });
       }
       for (const al of alertRefs) {
@@ -1317,6 +1390,11 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (patch.notes !== undefined) allowed.notes = patch.notes.slice(0, 500);
       try {
         await updateDoc(evRef, allowed);
+        setLastEventMutation((prev) => ({
+          seq: (prev?.seq ?? 0) + 1,
+          id: eventId,
+          updatedPatch: patch,
+        }));
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `families/${family.id}/events/${eventId}`);
       }
@@ -1329,6 +1407,11 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!family) return;
       try {
         await deleteDoc(doc(db, 'families', family.id, 'events', eventId));
+        setLastEventMutation((prev) => ({
+          seq: (prev?.seq ?? 0) + 1,
+          id: eventId,
+          deleted: true,
+        }));
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, `families/${family.id}/events/${eventId}`);
       }
@@ -2156,8 +2239,72 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { count: medicalReports.length };
   }, [family, medicalReports, fetchMedicalReportPages]);
 
-  const exportBackupJson = useCallback(() => {
+  const fetchEventsInRange = useCallback(
+    async (startMs: number, endMs = Date.now() + 60_000): Promise<CareEvent[]> => {
+      if (!family) return [];
+      try {
+        const q = query(
+          collection(db, 'families', family.id, 'events'),
+          where('timestampMs', '>=', startMs),
+          where('timestampMs', '<=', endMs),
+          orderBy('timestampMs', 'desc')
+        );
+        const snap = await getDocs(q);
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CareEvent, 'id'>) }));
+        list.sort((a, b) => b.timestampMs - a.timestampMs);
+        return list;
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, `families/${family.id}/events`);
+      }
+    },
+    [family]
+  );
+
+  const fetchWeightEvents = useCallback(async (): Promise<CareEvent[]> => {
+    if (!family) return [];
+    try {
+      const q = query(
+        collection(db, 'families', family.id, 'events'),
+        where('type', '==', 'weight')
+      );
+      const snap = await getDocs(q);
+      const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CareEvent, 'id'>) }));
+      list.sort((a, b) => b.timestampMs - a.timestampMs);
+      return list;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, `families/${family.id}/events`);
+    }
+  }, [family]);
+
+  const fetchAlertsSince = useCallback(
+    async (sinceMs: number): Promise<FamilyAlert[]> => {
+      if (!family) return [];
+      try {
+        const q = query(
+          collection(db, 'families', family.id, 'alerts'),
+          where('createdAt', '>=', Timestamp.fromMillis(sinceMs))
+        );
+        const snap = await getDocs(q);
+        return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FamilyAlert, 'id'>) }));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, `families/${family.id}/alerts`);
+      }
+    },
+    [family]
+  );
+
+  const exportBackupJson = useCallback(async () => {
     if (!family) return;
+    let allEvents = events;
+    try {
+      const snap = await getDocs(collection(db, 'families', family.id, 'events'));
+      allEvents = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<CareEvent, 'id'>) }))
+        .sort((a, b) => b.timestampMs - a.timestampMs);
+    } catch {
+      // Fallback to in-memory events if offline
+    }
+
     const payload = {
       app: 'Nido',
       version: 1,
@@ -2173,7 +2320,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         nightMode: family.nightMode ?? 'auto',
         ...(family.usefulPhones ? { usefulPhones: family.usefulPhones } : {}),
       },
-      events: events.map((e) => ({
+      events: allEvents.map((e) => ({
         type: e.type,
         timestampMs: e.timestampMs,
         ...(e.endTimestampMs !== undefined ? { endTimestampMs: e.endTimestampMs } : {}),
@@ -2241,14 +2388,24 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     URL.revokeObjectURL(url);
   }, [family, events, mamaCheckins, milkStash, schedules, pediatricQuestions, pediatricVisits]);
 
-  const exportEventsCsv = useCallback(() => {
+  const exportEventsCsv = useCallback(async () => {
     if (!family) return;
+    let allEvents = events;
+    try {
+      const snap = await getDocs(collection(db, 'families', family.id, 'events'));
+      allEvents = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<CareEvent, 'id'>) }))
+        .sort((a, b) => b.timestampMs - a.timestampMs);
+    } catch {
+      // Fallback to in-memory events if offline
+    }
+
     const escapeCsv = (val: unknown): string => {
       const str = String(val ?? '').replace(/"/g, '""');
       return `"${str}"`;
     };
     const header = ['Fecha_Hora_Inicio', 'Fecha_Hora_Fin', 'Tipo', 'Autor', 'Detalles', 'Notas'];
-    const rows = events.map((e) => [
+    const rows = allEvents.map((e) => [
       new Date(e.timestampMs).toLocaleString('es-ES', { timeZone: 'Europe/Madrid', hour12: false }),
       e.endTimestampMs
         ? new Date(e.endTimestampMs).toLocaleString('es-ES', {
@@ -2570,9 +2727,17 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
     let deletedCount = 0;
 
-    for (const ev of events) {
-      ops.push((b) => b.delete(doc(db, 'families', family.id, 'events', ev.id)));
-      deletedCount += 1;
+    try {
+      const evSnap = await getDocs(collection(db, 'families', family.id, 'events'));
+      for (const evDoc of evSnap.docs) {
+        ops.push((b) => b.delete(evDoc.ref));
+        deletedCount += 1;
+      }
+    } catch {
+      for (const ev of events) {
+        ops.push((b) => b.delete(doc(db, 'families', family.id, 'events', ev.id)));
+        deletedCount += 1;
+      }
     }
     let partnerCheckinsRemaining = 0;
     for (const mc of mamaCheckins) {
@@ -2591,9 +2756,17 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ops.push((b) => b.delete(doc(db, 'families', family.id, 'schedules', sc.id)));
       deletedCount += 1;
     }
-    for (const al of alerts) {
-      ops.push((b) => b.delete(doc(db, 'families', family.id, 'alerts', al.id)));
-      deletedCount += 1;
+    try {
+      const alSnap = await getDocs(collection(db, 'families', family.id, 'alerts'));
+      for (const alDoc of alSnap.docs) {
+        ops.push((b) => b.delete(alDoc.ref));
+        deletedCount += 1;
+      }
+    } catch {
+      for (const al of alerts) {
+        ops.push((b) => b.delete(doc(db, 'families', family.id, 'alerts', al.id)));
+        deletedCount += 1;
+      }
     }
     for (const q of pediatricQuestions) {
       ops.push((b) => b.delete(doc(db, 'families', family.id, 'pediatricQuestions', q.id)));
@@ -2664,6 +2837,11 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     familyLoading,
     members,
     events,
+    eventsWindowStartMs,
+    lastEventMutation,
+    fetchEventsInRange,
+    fetchWeightEvents,
+    fetchAlertsSince,
     mamaCheckins,
     milkStash,
     schedules,

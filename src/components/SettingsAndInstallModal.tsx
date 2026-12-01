@@ -68,6 +68,7 @@ export const SettingsAndInstallModal: React.FC<{
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [backupStatus, setBackupStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [importing, setImporting] = useState(false);
+  const [exportingType, setExportingType] = useState<'json' | 'csv' | null>(null);
   const [downloadingZip, setDownloadingZip] = useState(false);
 
   // Test mode clear
@@ -548,19 +549,35 @@ export const SettingsAndInstallModal: React.FC<{
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={exportBackupJson}
-              className="min-h-[46px] px-3 rounded-xl bg-[var(--nido-surface-muted)] text-xs font-semibold flex items-center justify-center gap-1.5"
+              disabled={exportingType !== null}
+              onClick={async () => {
+                setExportingType('json');
+                try {
+                  await exportBackupJson();
+                } finally {
+                  setExportingType(null);
+                }
+              }}
+              className="min-h-[46px] px-3 rounded-xl bg-[var(--nido-surface-muted)] text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-60"
             >
               <Download className="w-4 h-4 text-[var(--nido-sage)]" />
-              <span>Exportar JSON</span>
+              <span>{exportingType === 'json' ? 'Exportando...' : 'Exportar JSON'}</span>
             </button>
             <button
               type="button"
-              onClick={exportEventsCsv}
-              className="min-h-[46px] px-3 rounded-xl bg-[var(--nido-surface-muted)] text-xs font-semibold flex items-center justify-center gap-1.5"
+              disabled={exportingType !== null}
+              onClick={async () => {
+                setExportingType('csv');
+                try {
+                  await exportEventsCsv();
+                } finally {
+                  setExportingType(null);
+                }
+              }}
+              className="min-h-[46px] px-3 rounded-xl bg-[var(--nido-surface-muted)] text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-60"
             >
               <FileSpreadsheet className="w-4 h-4 text-[var(--nido-sage)]" />
-              <span>Exportar CSV</span>
+              <span>{exportingType === 'csv' ? 'Exportando...' : 'Exportar CSV'}</span>
             </button>
           </div>
 

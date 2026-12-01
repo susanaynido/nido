@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { BarChart3, Calendar, FileDown } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { BarChart3, Calendar, FileDown, History } from 'lucide-react';
 import { useNido } from '@/src/contexts/NidoContext';
 import {
   exportSevenDayPdf,
@@ -12,12 +12,112 @@ import { describeEventShort } from '@/src/components/HoyView';
 import type { CareEvent } from '@/src/types/nido';
 
 export const HistorialView: React.FC = () => {
-  const { family, events, mamaCheckins, nowMs, setEditingEvent } = useNido();
+  const {
+    family,
+    events,
+    eventsWindowStartMs,
+    lastEventMutation,
+    fetchEventsInRange,
+    fetchWeightEvents,
+    mamaCheckins,
+    nowMs,
+    setEditingEvent,
+  } = useNido();
   const [subTab, setSubTab] = useState<'timeline' | 'charts'>('timeline');
   const [filter, setFilter] = useState<'all' | 'feeding' | 'diaper' | 'sleep' | 'health'>('all');
 
+  // On-demand older events (> 14d) fetched via punctual getDocs
+  const [olderEvents, setOlderEvents] = useState<CareEvent[]>([]);
+  const [loadedFromMs, setLoadedFromMs] = useState<number | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [noMoreOlder, setNoMoreOlder] = useState(false);
+  const [chartWeights, setChartWeights] = useState<CareEvent[]>([]);
+
+  // Keep loaded archive events consistent if user edits/deletes an older event
+  useEffect(() => {
+    if (!lastEventMutation) return;
+    setOlderEvents((prev) => {
+      if (lastEventMutation.deleted) {
+        return prev.filter((e) => e.id !== lastEventMutation.id);
+      }
+      if (lastEventMutation.updatedPatch) {
+        return prev.map((e) =>
+          e.id === lastEventMutation.id ? { ...e, ...lastEventMutation.updatedPatch } : e
+        );
+      }
+      return prev;
+    });
+    setChartWeights((prev) => {
+      if (lastEventMutation.deleted) {
+        return prev.filter((e) => e.id !== lastEventMutation.id);
+      }
+      if (lastEventMutation.updatedPatch) {
+        return prev.map((e) =>
+          e.id === lastEventMutation.id ? { ...e, ...lastEventMutation.updatedPatch } : e
+        );
+      }
+      return prev;
+    });
+  }, [lastEventMutation]);
+
+  useEffect(() => {
+    if (subTab !== 'charts' || !family) return;
+    let cancelled = false;
+    void fetchWeightEvents()
+      .then((list) => {
+        if (!cancelled) setChartWeights(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [subTab, family, fetchWeightEvents]);
+
+  const allTimelineEvents = useMemo(() => {
+    const map = new Map<string, CareEvent>();
+    for (const ev of olderEvents) map.set(ev.id, ev);
+    for (const ev of events) map.set(ev.id, ev);
+    return Array.from(map.values()).sort((a, b) => b.timestampMs - a.timestampMs);
+  }, [events, olderEvents]);
+
+  const allWeightEvents = useMemo(() => {
+    const map = new Map<string, CareEvent>();
+    for (const ev of chartWeights) map.set(ev.id, ev);
+    for (const ev of events) {
+      if (ev.type === 'weight') map.set(ev.id, ev);
+    }
+    return Array.from(map.values()).sort((a, b) => b.timestampMs - a.timestampMs);
+  }, [chartWeights, events]);
+
+  const handleLoadPreviousDays = async (daysCount = 14) => {
+    if (!family || loadingOlder) return;
+    const currentEnd = (loadedFromMs ?? eventsWindowStartMs) - 1;
+    const nextStart = currentEnd - daysCount * 24 * 60 * 60 * 1000;
+    const birthMs = new Date(family.birthDateTime).getTime();
+    const clampedStart = Number.isNaN(birthMs)
+      ? nextStart
+      : Math.max(birthMs - 24 * 60 * 60 * 1000, nextStart);
+
+    setLoadingOlder(true);
+    try {
+      const fetched = await fetchEventsInRange(clampedStart, currentEnd);
+      setOlderEvents((prev) => {
+        const map = new Map<string, CareEvent>();
+        for (const e of prev) map.set(e.id, e);
+        for (const e of fetched) map.set(e.id, e);
+        return Array.from(map.values()).sort((a, b) => b.timestampMs - a.timestampMs);
+      });
+      setLoadedFromMs(clampedStart);
+      if (!Number.isNaN(birthMs) && clampedStart <= birthMs - 24 * 60 * 60 * 1000 && fetched.length === 0) {
+        setNoMoreOlder(true);
+      }
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
+
   const filteredEvents = useMemo(() => {
-    return events.filter((e) => {
+    return allTimelineEvents.filter((e) => {
       if (filter === 'all') return true;
       if (filter === 'feeding') return e.type === 'feeding' || e.type === 'bottle' || e.type === 'pumping';
       if (filter === 'diaper') return e.type === 'diaper';
@@ -30,7 +130,7 @@ export const HistorialView: React.FC = () => {
         e.type === 'bath'
       );
     });
-  }, [events, filter]);
+  }, [allTimelineEvents, filter]);
 
   const groupedByDay = useMemo(() => {
     const todayKey = getMadridDateKey(nowMs);
@@ -168,9 +268,9 @@ export const HistorialView: React.FC = () => {
 
           {groupedByDay.length === 0 ? (
             <div className="rounded-3xl bg-[var(--nido-surface)] border border-[var(--nido-border)] p-8 text-center space-y-2">
-              <p className="font-semibold">Aún no hay registros aquí</p>
+              <p className="font-semibold">No hay registros en los últimos días cargados</p>
               <p className="text-sm text-[var(--nido-text-muted)]">
-                Usa los botones de la pestaña Hoy para registrar la primera toma o pañal.
+                Por defecto mostramos los últimos 14 días para ahorrar batería y datos.
               </p>
             </div>
           ) : (
@@ -212,6 +312,31 @@ export const HistorialView: React.FC = () => {
               ))}
             </div>
           )}
+
+          {/* On-demand punctual fetch of older history (> 14 days) */}
+          <div className="pt-1 text-center space-y-1.5">
+            {!noMoreOlder ? (
+              <button
+                type="button"
+                disabled={loadingOlder}
+                onClick={() => void handleLoadPreviousDays(14)}
+                className="w-full min-h-[46px] rounded-2xl bg-[var(--nido-surface)] border border-[var(--nido-border)] text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
+              >
+                <History className="w-4 h-4 text-[var(--nido-sage)]" />
+                <span>
+                  {loadingOlder
+                    ? 'Cargando días anteriores...'
+                    : loadedFromMs
+                      ? `Cargar otros 14 días (cargado desde ${formatDateES(loadedFromMs)})`
+                      : 'Cargar días anteriores (mostrando últimos 14 días)'}
+                </span>
+              </button>
+            ) : (
+              <p className="text-xs text-[var(--nido-text-muted)]">
+                Historial completo cargado desde el nacimiento.
+              </p>
+            )}
+          </div>
         </>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -242,23 +367,20 @@ export const HistorialView: React.FC = () => {
                   {family.birthWeightGrams} g
                 </span>
               </div>
-              {events
-                .filter((e) => e.type === 'weight')
-                .slice(0, 5)
-                .map((w) => (
-                  <div
-                    key={w.id}
-                    className="flex items-center justify-between text-xs border-t border-[var(--nido-border)] pt-2"
-                  >
-                    <span className="text-[var(--nido-text-muted)]">
-                      {formatDateES(w.timestampMs)}
-                    </span>
-                    <span className="font-semibold tabular-nums">
-                      {String(w.details.weightGrams)} g
-                    </span>
-                  </div>
-                ))}
-              {events.filter((e) => e.type === 'weight').length === 0 && (
+              {allWeightEvents.slice(0, 6).map((w) => (
+                <div
+                  key={w.id}
+                  className="flex items-center justify-between text-xs border-t border-[var(--nido-border)] pt-2"
+                >
+                  <span className="text-[var(--nido-text-muted)]">
+                    {formatDateES(w.timestampMs)}
+                  </span>
+                  <span className="font-semibold tabular-nums">
+                    {String(w.details.weightGrams)} g
+                  </span>
+                </div>
+              ))}
+              {allWeightEvents.length === 0 && (
                 <p className="text-xs text-[var(--nido-text-muted)]">
                   Registra pesos desde «Más» o la pestaña Salud para ver la evolución.
                 </p>

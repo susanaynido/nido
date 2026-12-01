@@ -165,7 +165,13 @@ const NidoShell: React.FC = () => {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 w-full max-w-4xl mx-auto px-4 pt-4 pb-24">
+      <main
+        className={`flex-1 w-full max-w-4xl mx-auto px-4 pt-4 ${
+          tab === 'hoy'
+            ? 'pb-[calc(14.5rem+env(safe-area-inset-bottom))]'
+            : 'pb-[calc(6rem+env(safe-area-inset-bottom))]'
+        }`}
+      >
         {tab === 'hoy' && <HoyView onGoToTab={(t) => navigateTab(t)} />}
         {tab === 'historial' && <HistorialView />}
         {tab === 'mama' && <MamaView />}
@@ -174,7 +180,13 @@ const NidoShell: React.FC = () => {
 
       {/* 5-Second Undo & Add Details Toast */}
       {toast && (
-        <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-md rounded-2xl bg-[#1F2922] dark:bg-[#2A352E] text-[#F6F3EB] px-4 py-3 shadow-xl border border-white/10 flex items-center justify-between gap-2 text-xs sm:text-sm">
+        <div
+          className={`fixed left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-md rounded-2xl bg-[#1F2922] dark:bg-[#2A352E] text-[#F6F3EB] px-4 py-3 shadow-xl border border-white/10 flex items-center justify-between gap-2 text-xs sm:text-sm ${
+            tab === 'hoy'
+              ? 'bottom-[calc(13.25rem+max(0.5rem,env(safe-area-inset-bottom)))]'
+              : 'bottom-[calc(4.75rem+max(0.5rem,env(safe-area-inset-bottom)))]'
+          }`}
+        >
           <span className="font-semibold truncate">{toast.label}</span>
           <div className="flex items-center gap-2 shrink-0">
             <button

@@ -378,7 +378,13 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-start gap-2.5">
-                  <ShieldAlert className="w-5 h-5 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                  <ShieldAlert
+                    className={`w-5 h-5 shrink-0 mt-0.5 ${
+                      a.severity === 'red'
+                        ? 'text-red-600 dark:text-red-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  />
                   <div>
                     <p className="font-semibold text-sm">{a.title}</p>
                     <p className="text-xs opacity-90 mt-0.5 leading-relaxed">{a.message}</p>
@@ -387,9 +393,9 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
                 <button
                   type="button"
                   onClick={() => resolveAlert(a.id)}
-                  className="min-h-[36px] px-2.5 rounded-xl bg-black/10 dark:bg-white/10 text-xs font-medium shrink-0"
+                  className="min-h-[40px] px-3 rounded-xl bg-black/10 dark:bg-white/10 text-xs font-semibold shrink-0 active:scale-[0.97]"
                 >
-                  Visto
+                  {a.severity === 'red' ? 'Ya lo hemos consultado' : 'Entendido'}
                 </button>
               </div>
               {a.severity === 'red' && (
@@ -647,101 +653,101 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
             {formatDurationCompact(summary24h.sleepTotalSeconds)} · {summary24h.napCount}{' '}
             {summary24h.napCount === 1 ? 'siesta' : 'siestas'}
           </p>
-          {trafficBadge(summary24h.sleepStatus, summary24h.sleepStatusLabel)}
+          <p className="text-xs text-[var(--nido-text-muted)]">Horas registradas · últimas 24 h</p>
         </button>
       </div>
 
-      {/* Fixed Safe Sleep Card */}
-      <div className="rounded-2xl bg-[var(--nido-surface-muted)]/80 border border-[var(--nido-border)] p-3.5 space-y-1">
-        <p className="text-xs font-semibold text-[var(--nido-sage-strong)]">
-          Sueño seguro (0-6 meses)
-        </p>
-        <p className="text-xs text-[var(--nido-text-muted)] leading-relaxed">
-          Siempre boca arriba · Colchón firme · Cuna sin almohadas, peluches ni chichoneras · En vuestra habitación · Sin exceso de abrigo ni humo.
-        </p>
-      </div>
+      {/* Last 3 Today Records Quick Peek */}
+      {events.length > 0 && (
+        <div className="rounded-3xl bg-[var(--nido-surface)] border border-[var(--nido-border)] divide-y divide-[var(--nido-border)]">
+          {events.slice(0, 3).map((ev) => (
+            <button
+              key={ev.id}
+              type="button"
+              onClick={() => setEditingEvent(ev)}
+              className="w-full min-h-[54px] px-4 py-2.5 flex items-center justify-between gap-3 text-left"
+            >
+              <div className="min-w-0">
+                <p className="text-sm font-medium truncate">{describeEventShort(ev)}</p>
+                <p className="text-xs text-[var(--nido-text-muted)]">
+                  {formatHHMM(ev.timestampMs)} · {ev.authorRole === 'mama' ? '👩 Mamá' : '👨 Papá'}
+                </p>
+              </div>
+              <span className="text-xs text-[var(--nido-sage)] font-medium shrink-0">
+                Editar
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
 
-      {/* Giant Thumb-Zone Action Grid */}
-      <div className="pt-1 space-y-3">
-        <div className="grid grid-cols-2 gap-3">
+      {/* Fixed Thumb-Zone Action Bar (Always visible above bottom tabs) */}
+      <div className="fixed left-0 right-0 z-20 bottom-[calc(4rem+max(0.5rem,env(safe-area-inset-bottom)))] bg-[var(--nido-bg)]/95 backdrop-blur-md border-t border-[var(--nido-border)] px-3 py-2">
+        <div className="max-w-4xl mx-auto grid grid-cols-2 gap-2">
           <button
             type="button"
             onClick={handleTapPecho}
-            className="min-h-[96px] rounded-3xl bg-[var(--nido-sage)] text-white p-4 flex flex-col items-center justify-center gap-1.5 shadow-sm active:scale-[0.97] transition-transform"
+            className="min-h-[58px] rounded-2xl bg-[var(--nido-sage)] text-white px-3 py-2 flex items-center justify-center gap-2.5 shadow-sm active:scale-[0.97] transition-transform"
           >
-            <span className="text-2xl" aria-hidden="true">
+            <span className="text-xl shrink-0" aria-hidden="true">
               🤱
             </span>
-            <span className="text-lg font-bold tracking-tight">PECHO</span>
-            <span className="text-[11px] opacity-90">
-              {activeFeed ? 'En marcha' : `Toca ${suggestedSide}`}
-            </span>
+            <div className="text-left min-w-0">
+              <p className="text-sm font-bold tracking-tight leading-tight">PECHO</p>
+              <p className="text-[11px] opacity-90 truncate leading-tight">
+                {activeFeed ? 'En marcha' : `Toca ${suggestedSide}`}
+              </p>
+            </div>
           </button>
 
           <button
             type="button"
             onClick={handleTapPanal}
-            className="min-h-[96px] rounded-3xl bg-[var(--nido-surface)] border-2 border-[var(--nido-sage)]/45 text-[var(--nido-text)] p-4 flex flex-col items-center justify-center gap-1.5 active:scale-[0.97] transition-transform"
+            className="min-h-[58px] rounded-2xl bg-[var(--nido-surface)] border-2 border-[var(--nido-sage)]/45 text-[var(--nido-text)] px-3 py-2 flex items-center justify-center gap-2.5 active:scale-[0.97] transition-transform"
           >
-            <span className="text-2xl" aria-hidden="true">
+            <span className="text-xl shrink-0" aria-hidden="true">
               🧷
             </span>
-            <span className="text-lg font-bold tracking-tight">PAÑAL</span>
-            <span className="text-[11px] text-[var(--nido-text-muted)]">Pis · Caca · Ambos</span>
+            <div className="text-left min-w-0">
+              <p className="text-sm font-bold tracking-tight leading-tight">PAÑAL</p>
+              <p className="text-[11px] text-[var(--nido-text-muted)] truncate leading-tight">
+                Pis · Caca · Ambos
+              </p>
+            </div>
           </button>
 
           <button
             type="button"
             onClick={handleTapSueno}
-            className="min-h-[96px] rounded-3xl bg-[var(--nido-surface)] border border-[var(--nido-border)] text-[var(--nido-text)] p-4 flex flex-col items-center justify-center gap-1.5 active:scale-[0.97] transition-transform"
+            className="min-h-[58px] rounded-2xl bg-[var(--nido-surface)] border border-[var(--nido-border)] text-[var(--nido-text)] px-3 py-2 flex items-center justify-center gap-2.5 active:scale-[0.97] transition-transform"
           >
-            <span className="text-2xl" aria-hidden="true">
+            <span className="text-xl shrink-0" aria-hidden="true">
               {activeSleep ? '☀️' : '😴'}
             </span>
-            <span className="text-lg font-bold tracking-tight">
-              {activeSleep ? 'DESPERTÓ' : 'SUEÑO'}
-            </span>
-            <span className="text-[11px] text-[var(--nido-text-muted)]">
-              {activeSleep ? 'Parar cronómetro' : 'Dormido o pasado'}
-            </span>
+            <div className="text-left min-w-0">
+              <p className="text-sm font-bold tracking-tight leading-tight">
+                {activeSleep ? 'DESPERTÓ' : 'SUEÑO'}
+              </p>
+              <p className="text-[11px] text-[var(--nido-text-muted)] truncate leading-tight">
+                {activeSleep ? 'Parar cronómetro' : 'Dormido o pasado'}
+              </p>
+            </div>
           </button>
 
           <button
             type="button"
             onClick={() => setSheet('more')}
-            className="min-h-[96px] rounded-3xl bg-[var(--nido-surface-muted)] border border-[var(--nido-border)] text-[var(--nido-text)] p-4 flex flex-col items-center justify-center gap-1.5 active:scale-[0.97] transition-transform"
+            className="min-h-[58px] rounded-2xl bg-[var(--nido-surface-muted)] border border-[var(--nido-border)] text-[var(--nido-text)] px-3 py-2 flex items-center justify-center gap-2.5 active:scale-[0.97] transition-transform"
           >
-            <Plus className="w-7 h-7 text-[var(--nido-sage)]" />
-            <span className="text-lg font-bold tracking-tight">MÁS</span>
-            <span className="text-[11px] text-[var(--nido-text-muted)]">
-              Baño, bibi, peso, temp...
-            </span>
+            <Plus className="w-5 h-5 text-[var(--nido-sage)] shrink-0" />
+            <div className="text-left min-w-0">
+              <p className="text-sm font-bold tracking-tight leading-tight">MÁS</p>
+              <p className="text-[11px] text-[var(--nido-text-muted)] truncate leading-tight">
+                Baño, bibi, peso...
+              </p>
+            </div>
           </button>
         </div>
-
-        {/* Last 3 Today Records Quick Peek */}
-        {events.length > 0 && (
-          <div className="rounded-3xl bg-[var(--nido-surface)] border border-[var(--nido-border)] divide-y divide-[var(--nido-border)]">
-            {events.slice(0, 3).map((ev) => (
-              <button
-                key={ev.id}
-                type="button"
-                onClick={() => setEditingEvent(ev)}
-                className="w-full min-h-[54px] px-4 py-2.5 flex items-center justify-between gap-3 text-left"
-              >
-                <div className="min-w-0">
-                  <p className="text-sm font-medium truncate">{describeEventShort(ev)}</p>
-                  <p className="text-xs text-[var(--nido-text-muted)]">
-                    {formatHHMM(ev.timestampMs)} · {ev.authorRole === 'mama' ? '👩 Mamá' : '👨 Papá'}
-                  </p>
-                </div>
-                <span className="text-xs text-[var(--nido-sage)] font-medium shrink-0">
-                  Editar
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
       </div>
 
       {/* SHEET: ACTIVE BREASTFEEDING TIMER */}
@@ -1105,8 +1111,13 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
               </details>
             </div>
 
-            <div className="rounded-2xl bg-[var(--nido-bg)] border border-[var(--nido-border)] p-3.5 text-xs text-[var(--nido-text-muted)] leading-relaxed">
-              <strong>Sueño seguro:</strong> boca arriba, colchón firme, cuna sin almohadas ni peluches, en la habitación de los padres, sin exceso de abrigo ni humo.
+            <div className="rounded-2xl bg-[var(--nido-surface-muted)]/80 border border-[var(--nido-border)] p-3.5 space-y-1">
+              <p className="text-xs font-semibold text-[var(--nido-sage-strong)]">
+                Sueño seguro (0-6 meses)
+              </p>
+              <p className="text-xs text-[var(--nido-text-muted)] leading-relaxed">
+                Siempre boca arriba · Colchón firme · Cuna sin almohadas, peluches ni chichoneras · En vuestra habitación · Sin exceso de abrigo ni humo.
+              </p>
             </div>
           </div>
         </BottomSheet>
@@ -1520,6 +1531,14 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
                 Fiebre ≥ 38 °C en menor de 3 meses: acude a urgencias de inmediato (112).
               </div>
             )}
+            {(() => {
+              const parsedT = Number(tempInput.replace(',', '.'));
+              return parsedT > 0 && parsedT < 36 && dayOfLife < 90 ? (
+                <div className="rounded-2xl bg-amber-500/12 border border-amber-500/40 p-3.5 text-xs font-semibold text-amber-900 dark:text-amber-200 leading-relaxed">
+                  Temperatura baja. Abrígalo, haz piel con piel y vuelve a medirla en 30 min; si sigue baja o lo ves decaído, consulta.
+                </div>
+              ) : null;
+            })()}
             <button
               type="submit"
               className="w-full min-h-[52px] rounded-2xl bg-[var(--nido-sage)] text-white font-semibold"
