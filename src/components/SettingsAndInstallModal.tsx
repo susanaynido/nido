@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useNido } from '@/src/contexts/NidoContext';
+import { useHistoryBack } from '@/src/hooks/useHistoryBack';
 import { InstallGuideModal, PWAInstallButton } from '@/src/components/PWAInstallBanner';
 import { parseDatetimeLocalToISO, toDatetimeLocalValue } from '@/src/lib/clinical';
 import {
@@ -46,6 +47,8 @@ export const SettingsAndInstallModal: React.FC<{
     clearAllTestData,
     signOut,
   } = useNido();
+
+  useHistoryBack(open, onClose);
 
   const [copied, setCopied] = useState(false);
   const [notifMsg, setNotifMsg] = useState<string | null>(null);
@@ -164,24 +167,25 @@ export const SettingsAndInstallModal: React.FC<{
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs pt-[max(0.75rem,env(safe-area-inset-top))]"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-[var(--nido-surface)] text-[var(--nido-text)] border border-[var(--nido-border)] p-5 space-y-5 max-h-[90dvh] overflow-y-auto"
+        className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-[var(--nido-surface)] text-[var(--nido-text)] border border-[var(--nido-border)] p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-5 max-h-[calc(100dvh-max(0.75rem,env(safe-area-inset-top))-0.5rem)] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="w-10 h-1.5 rounded-full bg-[var(--nido-border)] mx-auto sm:hidden" />
-        <div className="flex items-center justify-between">
-          <h2 className="text-xl font-semibold">Ajustes, familia y copia</h2>
+        <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={onClose}
-            aria-label="Cerrar"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--nido-surface-muted)]"
+            aria-label="Cerrar ajustes"
+            className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[var(--nido-surface-muted)] border border-[var(--nido-border)] text-xs font-semibold flex items-center gap-1 shrink-0 active:scale-[0.97]"
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
+            <span>Cerrar</span>
           </button>
+          <h2 className="text-xl font-semibold truncate">Ajustes, familia y copia</h2>
         </div>
 
         {/* Invite Partner */}

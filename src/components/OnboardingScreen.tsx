@@ -106,7 +106,7 @@ export const OnboardingScreen: React.FC = () => {
   };
 
   return (
-    <div className="min-h-dvh bg-[var(--nido-bg)] text-[var(--nido-text)] py-6 px-4 sm:px-6">
+    <div className="min-h-dvh bg-[var(--nido-bg)] text-[var(--nido-text)] py-6 pt-safe pb-safe px-4 sm:px-6">
       <div className="max-w-xl mx-auto space-y-5">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2.5">

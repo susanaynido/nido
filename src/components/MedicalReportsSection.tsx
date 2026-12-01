@@ -16,6 +16,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { useNido } from '@/src/contexts/NidoContext';
+import { useHistoryBack } from '@/src/hooks/useHistoryBack';
 import { getMadridDateKey } from '@/src/lib/clinical';
 import {
   compressMedicalImage,
@@ -72,6 +73,17 @@ export const MedicalReportsSection: React.FC = () => {
   // Fullscreen viewer state
   const [viewerReport, setViewerReport] = useState<MedicalReport | null>(null);
 
+  const resetComposer = () => {
+    setComposerOpen(false);
+    setPendingPages([]);
+    setComposerError(null);
+    setTitle('');
+    setNotes('');
+  };
+
+  useHistoryBack(composerOpen, resetComposer);
+  useHistoryBack(viewerReport !== null, () => setViewerReport(null));
+
   const filteredReports = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     return medicalReports.filter((rep) => {
@@ -123,14 +135,6 @@ export const MedicalReportsSection: React.FC = () => {
     } finally {
       setCompressing(false);
     }
-  };
-
-  const resetComposer = () => {
-    setComposerOpen(false);
-    setPendingPages([]);
-    setComposerError(null);
-    setTitle('');
-    setNotes('');
   };
 
   const handleSaveReport = async (e: React.FormEvent) => {
@@ -310,24 +314,25 @@ export const MedicalReportsSection: React.FC = () => {
       {/* COMPOSER BOTTOM SHEET */}
       {composerOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs pt-[max(0.75rem,env(safe-area-inset-top))]"
           onClick={resetComposer}
         >
           <div
-            className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-[var(--nido-surface)] text-[var(--nido-text)] border border-[var(--nido-border)] p-5 space-y-4 max-h-[90dvh] overflow-y-auto"
+            className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-[var(--nido-surface)] text-[var(--nido-text)] border border-[var(--nido-border)] p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-4 max-h-[calc(100dvh-max(0.75rem,env(safe-area-inset-top))-0.5rem)] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="w-10 h-1.5 rounded-full bg-[var(--nido-border)] mx-auto sm:hidden" />
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-semibold">Guardar informe médico</h3>
+            <div className="flex items-center gap-3">
               <button
                 type="button"
                 onClick={resetComposer}
                 aria-label="Cerrar"
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--nido-surface-muted)]"
+                className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[var(--nido-surface-muted)] border border-[var(--nido-border)] text-xs font-semibold flex items-center gap-1 shrink-0 active:scale-[0.97]"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
+                <span>Cerrar</span>
               </button>
+              <h3 className="text-lg font-semibold truncate">Guardar informe médico</h3>
             </div>
 
             <form onSubmit={handleSaveReport} className="space-y-4">
@@ -510,16 +515,20 @@ const MedicalReportViewerModal: React.FC<{
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pageIdx, setPageIdx] = useState(0);
 
-  // Zoom & Pan state
+  // Zoom, Pan & Swipe-down state
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const [pullDownY, setPullDownY] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
   const gestureRef = useRef<{
     mode: 'none' | 'pan_or_swipe' | 'pinch';
+    dragAxis: 'none' | 'x' | 'y';
+    ignoreEdgeSwipe: boolean;
     startX: number;
     startY: number;
+    startTime: number;
     startOffsetX: number;
     startOffsetY: number;
     startDist: number;
@@ -527,8 +536,11 @@ const MedicalReportViewerModal: React.FC<{
     lastTapAt: number;
   }>({
     mode: 'none',
+    dragAxis: 'none',
+    ignoreEdgeSwipe: false,
     startX: 0,
     startY: 0,
+    startTime: 0,
     startOffsetX: 0,
     startOffsetY: 0,
     startDist: 0,
@@ -543,6 +555,7 @@ const MedicalReportViewerModal: React.FC<{
     setPageIdx(0);
     setScale(1);
     setOffset({ x: 0, y: 0 });
+    setPullDownY(0);
     fetchPages(report.id)
       .then((res) => {
         if (active) setPages(res);
@@ -615,8 +628,10 @@ const MedicalReportViewerModal: React.FC<{
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length === 2) {
       gestureRef.current.mode = 'pinch';
+      gestureRef.current.dragAxis = 'none';
       gestureRef.current.startDist = getTouchDistance(e.touches[0], e.touches[1]);
       gestureRef.current.startScale = scale;
+      setPullDownY(0);
       return;
     }
     if (e.touches.length === 1) {
@@ -633,8 +648,11 @@ const MedicalReportViewerModal: React.FC<{
       }
       gestureRef.current.lastTapAt = now;
       gestureRef.current.mode = 'pan_or_swipe';
+      gestureRef.current.dragAxis = 'none';
+      gestureRef.current.ignoreEdgeSwipe = e.touches[0].clientX <= 22;
       gestureRef.current.startX = e.touches[0].clientX;
       gestureRef.current.startY = e.touches[0].clientY;
+      gestureRef.current.startTime = now;
       gestureRef.current.startOffsetX = offset.x;
       gestureRef.current.startOffsetY = offset.y;
     }
@@ -655,14 +673,29 @@ const MedicalReportViewerModal: React.FC<{
       }
       return;
     }
-    if (gestureRef.current.mode === 'pan_or_swipe' && e.touches.length === 1 && scale > 1.05) {
+    if (gestureRef.current.mode === 'pan_or_swipe' && e.touches.length === 1) {
       const dx = e.touches[0].clientX - gestureRef.current.startX;
       const dy = e.touches[0].clientY - gestureRef.current.startY;
-      const maxPan = 220 * (scale - 1);
-      setOffset({
-        x: Math.max(-maxPan, Math.min(maxPan, gestureRef.current.startOffsetX + dx)),
-        y: Math.max(-maxPan, Math.min(maxPan, gestureRef.current.startOffsetY + dy)),
-      });
+      if (scale > 1.05) {
+        const maxPan = 220 * (scale - 1);
+        setOffset({
+          x: Math.max(-maxPan, Math.min(maxPan, gestureRef.current.startOffsetX + dx)),
+          y: Math.max(-maxPan, Math.min(maxPan, gestureRef.current.startOffsetY + dy)),
+        });
+        return;
+      }
+
+      if (gestureRef.current.dragAxis === 'none' && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
+        if (dy > 0 && Math.abs(dy) > Math.abs(dx) * 1.15) {
+          gestureRef.current.dragAxis = 'y';
+        } else if (!gestureRef.current.ignoreEdgeSwipe && Math.abs(dx) > Math.abs(dy)) {
+          gestureRef.current.dragAxis = 'x';
+        }
+      }
+
+      if (gestureRef.current.dragAxis === 'y') {
+        setPullDownY(Math.max(0, Math.min(260, dy)));
+      }
     }
   };
 
@@ -673,28 +706,59 @@ const MedicalReportViewerModal: React.FC<{
       e.changedTouches.length === 1
     ) {
       const dx = e.changedTouches[0].clientX - gestureRef.current.startX;
-      if (dx < -55 && pageIdx < pages.length - 1) {
-        goToPage(pageIdx + 1);
-      } else if (dx > 55 && pageIdx > 0) {
-        goToPage(pageIdx - 1);
+      const dy = e.changedTouches[0].clientY - gestureRef.current.startY;
+      const elapsed = Date.now() - gestureRef.current.startTime;
+
+      if (gestureRef.current.dragAxis === 'y') {
+        if (dy > 85 || (dy > 48 && elapsed < 260)) {
+          setPullDownY(0);
+          onClose();
+          return;
+        }
+      } else if (
+        gestureRef.current.dragAxis === 'x' &&
+        !gestureRef.current.ignoreEdgeSwipe
+      ) {
+        if (dx < -55 && pageIdx < pages.length - 1) {
+          goToPage(pageIdx + 1);
+        } else if (dx > 55 && pageIdx > 0) {
+          goToPage(pageIdx - 1);
+        }
       }
     }
+    setPullDownY(0);
     if (e.touches.length === 0) {
       gestureRef.current.mode = 'none';
+      gestureRef.current.dragAxis = 'none';
     }
   };
 
+  const backdropOpacity = Math.max(0.35, 0.96 - pullDownY / 360);
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/95 text-white flex flex-col">
-      {/* Top Bar */}
-      <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-white/15">
-        <div className="min-w-0">
+    <div
+      className="fixed inset-0 z-50 text-white flex flex-col"
+      style={{ backgroundColor: `rgba(0, 0, 0, ${backdropOpacity.toFixed(2)})` }}
+    >
+      {/* Top Bar with iPhone notch/Dynamic Island safe area & prominent top-left Atrás */}
+      <div className="relative z-20 shrink-0 flex items-center justify-between gap-2 px-3 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] bg-gradient-to-b from-black/85 via-black/65 to-transparent border-b border-white/15">
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Volver a informes médicos"
+          className="min-h-[44px] min-w-[44px] px-3 rounded-2xl bg-black/60 backdrop-blur-md border border-white/30 text-white text-sm font-semibold flex items-center gap-0.5 shrink-0 active:scale-[0.97]"
+        >
+          <ChevronLeft className="w-5 h-5 -ml-1" />
+          <span>Atrás</span>
+        </button>
+
+        <div className="min-w-0 flex-1 px-1">
           <p className="text-sm font-semibold truncate">
             {report.title || typeMeta?.label || 'Informe médico'}
           </p>
-          <p className="text-xs text-white/70">
+          <p className="text-xs text-white/75 truncate">
             {formatReportDateES(report.dateISO)} · {typeMeta?.shortLabel ?? report.reportType}
-            {pages.length > 0 ? ` · Página ${pageIdx + 1} de ${pages.length}` : ''}
+            {pages.length > 0 ? ` · ${pageIdx + 1}/${pages.length}` : ''}
           </p>
         </div>
 
@@ -707,7 +771,7 @@ const MedicalReportViewerModal: React.FC<{
               if (next <= 1.02) setOffset({ x: 0, y: 0 });
             }}
             aria-label="Alejar"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-white/10"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-black/50 border border-white/20 hover:bg-white/15"
           >
             <ZoomOut className="w-5 h-5" />
           </button>
@@ -715,24 +779,16 @@ const MedicalReportViewerModal: React.FC<{
             type="button"
             onClick={() => setScale((s) => Math.min(4, Number((s + 0.5).toFixed(2))))}
             aria-label="Acercar"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-white/10"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-black/50 border border-white/20 hover:bg-white/15"
           >
             <ZoomIn className="w-5 h-5" />
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Cerrar visor"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-white/10"
-          >
-            <X className="w-6 h-6" />
           </button>
         </div>
       </div>
 
-      {/* Main Pinch & Swipe Image Stage */}
+      {/* Main Pinch, Swipe-Page & Swipe-Down Image Stage */}
       <div
-        className="relative flex-1 overflow-hidden flex items-center justify-center touch-none select-none"
+        className="relative flex-1 min-h-0 overflow-hidden flex items-center justify-center touch-none select-none"
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
@@ -751,7 +807,7 @@ const MedicalReportViewerModal: React.FC<{
               alt={`Página ${pageIdx + 1}`}
               draggable={false}
               style={{
-                transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
+                transform: `translate3d(${offset.x}px, ${offset.y + pullDownY}px, 0) scale(${scale})`,
               }}
               className="max-w-full max-h-full object-contain transition-transform duration-75 ease-out"
             />
@@ -760,7 +816,7 @@ const MedicalReportViewerModal: React.FC<{
                 type="button"
                 onClick={() => goToPage(pageIdx - 1)}
                 aria-label="Página anterior"
-                className="absolute left-2 top-1/2 -translate-y-1/2 min-h-[48px] min-w-[48px] rounded-full bg-black/55 border border-white/20 flex items-center justify-center"
+                className="absolute left-2 top-1/2 -translate-y-1/2 min-h-[48px] min-w-[48px] rounded-full bg-black/60 border border-white/25 flex items-center justify-center"
               >
                 <ChevronLeft className="w-6 h-6" />
               </button>
@@ -770,7 +826,7 @@ const MedicalReportViewerModal: React.FC<{
                 type="button"
                 onClick={() => goToPage(pageIdx + 1)}
                 aria-label="Página siguiente"
-                className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[48px] min-w-[48px] rounded-full bg-black/55 border border-white/20 flex items-center justify-center"
+                className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[48px] min-w-[48px] rounded-full bg-black/60 border border-white/25 flex items-center justify-center"
               >
                 <ChevronRight className="w-6 h-6" />
               </button>
@@ -782,7 +838,7 @@ const MedicalReportViewerModal: React.FC<{
       </div>
 
       {/* Bottom Metadata & Actions */}
-      <div className="px-4 py-3 border-t border-white/15 bg-black/80 space-y-2.5">
+      <div className="relative z-20 shrink-0 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-white/15 bg-black/85 space-y-2.5">
         {report.notes && (
           <p className="text-xs text-white/85 leading-relaxed max-h-16 overflow-y-auto">
             {report.notes}

@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ChevronLeft,
   Clock,
   Heart,
   HelpCircle,
@@ -8,6 +9,7 @@ import {
   Stethoscope,
 } from 'lucide-react';
 import { NidoProvider, useNido } from '@/src/contexts/NidoContext';
+import { setRootPopHandler } from '@/src/lib/backStack';
 import { ErrorBoundary } from '@/src/components/ErrorBoundary';
 import { AuthScreen } from '@/src/components/AuthScreen';
 import { OnboardingScreen } from '@/src/components/OnboardingScreen';
@@ -42,6 +44,40 @@ const NidoShell: React.FC = () => {
   const [tab, setTab] = useState<MainTab>('hoy');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+
+  const navigateTab = useCallback(
+    (nextTab: MainTab) => {
+      if (nextTab === tab) return;
+      setTab(nextTab);
+      try {
+        window.history.pushState({ __nidoTab: nextTab }, '');
+      } catch {
+        // Ignore history restrictions
+      }
+    },
+    [tab]
+  );
+
+  useEffect(() => {
+    try {
+      const cur = window.history.state as { __nidoTab?: MainTab; __nidoBackToken?: number } | null;
+      if (!cur?.__nidoTab && !cur?.__nidoBackToken) {
+        window.history.replaceState({ __nidoTab: 'hoy' }, '');
+      }
+    } catch {
+      // Ignore history restrictions
+    }
+
+    setRootPopHandler((state) => {
+      const next = (state as { __nidoTab?: MainTab } | null)?.__nidoTab;
+      if (next === 'hoy' || next === 'historial' || next === 'mama' || next === 'salud') {
+        setTab(next);
+      } else {
+        setTab((prev) => (prev !== 'hoy' ? 'hoy' : prev));
+      }
+    });
+    return () => setRootPopHandler(null);
+  }, []);
 
   // Loading / custom splash screen
   if (!authReady || (user && user.emailVerified && familyLoading)) {
@@ -80,13 +116,25 @@ const NidoShell: React.FC = () => {
       {/* Compact Top Bar */}
       <header className="sticky top-0 z-30 bg-[var(--nido-bg)]/90 backdrop-blur-md border-b border-[var(--nido-border)] pt-safe">
         <div className="max-w-4xl mx-auto px-4 h-14 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <img
-              src={`${import.meta.env.BASE_URL}icon.svg`}
-              alt="Nido"
-              className="w-8 h-8 rounded-xl shrink-0"
-              referrerPolicy="no-referrer"
-            />
+          <div className="flex items-center gap-2 min-w-0">
+            {tab !== 'hoy' ? (
+              <button
+                type="button"
+                onClick={() => navigateTab('hoy')}
+                aria-label="Volver a Hoy"
+                className="min-h-[44px] min-w-[44px] px-2.5 -ml-1.5 rounded-xl bg-[var(--nido-surface-muted)]/80 border border-[var(--nido-border)] text-xs font-semibold flex items-center gap-0.5 shrink-0 active:scale-[0.97]"
+              >
+                <ChevronLeft className="w-4 h-4" />
+                <span>Hoy</span>
+              </button>
+            ) : (
+              <img
+                src={`${import.meta.env.BASE_URL}icon.svg`}
+                alt="Nido"
+                className="w-8 h-8 rounded-xl shrink-0"
+                referrerPolicy="no-referrer"
+              />
+            )}
             <h1 className="font-serif-nido text-lg sm:text-xl font-semibold truncate">
               {family.babyName} · Día {dayOfLife} de vida
             </h1>
@@ -118,7 +166,7 @@ const NidoShell: React.FC = () => {
 
       {/* Main Content */}
       <main className="flex-1 w-full max-w-4xl mx-auto px-4 pt-4 pb-24">
-        {tab === 'hoy' && <HoyView onGoToTab={(t) => setTab(t)} />}
+        {tab === 'hoy' && <HoyView onGoToTab={(t) => navigateTab(t)} />}
         {tab === 'historial' && <HistorialView />}
         {tab === 'mama' && <MamaView />}
         {tab === 'salud' && <SaludView />}
@@ -167,7 +215,7 @@ const NidoShell: React.FC = () => {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id)}
+                onClick={() => navigateTab(item.id)}
                 className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] transition-colors ${
                   active
                     ? 'text-[var(--nido-sage-strong)] font-semibold'

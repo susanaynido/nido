@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { useNido } from '@/src/contexts/NidoContext';
+import { useHistoryBack } from '@/src/hooks/useHistoryBack';
 import {
   formatDurationCompact,
   formatHHMM,
@@ -73,6 +74,7 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
   } = useNido();
 
   const [sheet, setSheet] = useState<ActiveSheet>(null);
+  useHistoryBack(sheet !== null, () => setSheet(null));
   const [selectedPoopColor, setSelectedPoopColor] = useState<PoopColorId>(
     family?.lastPoopColor ?? 'meconio'
   );
@@ -1482,24 +1484,25 @@ const BottomSheet: React.FC<{
   children: React.ReactNode;
 }> = ({ title, onClose, children }) => (
   <div
-    className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-xs"
+    className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs pt-[max(0.75rem,env(safe-area-inset-top))]"
     onClick={onClose}
   >
     <div
-      className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-[var(--nido-surface)] text-[var(--nido-text)] border border-[var(--nido-border)] p-5 space-y-4 max-h-[85dvh] overflow-y-auto"
+      className="w-full max-w-lg rounded-t-3xl sm:rounded-3xl bg-[var(--nido-surface)] text-[var(--nido-text)] border border-[var(--nido-border)] p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-4 max-h-[calc(100dvh-max(0.75rem,env(safe-area-inset-top))-0.5rem)] overflow-y-auto"
       onClick={(e) => e.stopPropagation()}
     >
       <div className="w-10 h-1.5 rounded-full bg-[var(--nido-border)] mx-auto sm:hidden" />
-      <div className="flex items-center justify-between">
-        <h3 className="text-lg font-semibold">{title}</h3>
+      <div className="flex items-center gap-3">
         <button
           type="button"
           onClick={onClose}
           aria-label="Cerrar"
-          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-[var(--nido-surface-muted)]"
+          className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[var(--nido-surface-muted)] border border-[var(--nido-border)] text-xs font-semibold flex items-center gap-1 shrink-0 active:scale-[0.97]"
         >
-          <X className="w-5 h-5" />
+          <X className="w-4 h-4" />
+          <span>Cerrar</span>
         </button>
+        <h3 className="text-lg font-semibold truncate">{title}</h3>
       </div>
       {children}
     </div>

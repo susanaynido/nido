@@ -80,7 +80,7 @@ export const AuthScreen: React.FC = () => {
   // Email verification gate (ensures request.auth.token.email_verified == true in Firestore rules)
   if (user && !user.emailVerified) {
     return (
-      <div className="min-h-dvh flex items-center justify-center p-5 bg-[var(--nido-bg)] text-[var(--nido-text)]">
+      <div className="min-h-dvh flex items-center justify-center p-5 pt-safe pb-safe bg-[var(--nido-bg)] text-[var(--nido-text)]">
         <div className="w-full max-w-md rounded-3xl bg-[var(--nido-surface)] border border-[var(--nido-border)] p-6 space-y-5">
           <div className="w-12 h-12 rounded-2xl bg-[var(--nido-sage-soft)] text-[var(--nido-sage)] flex items-center justify-center">
             <Mail className="w-6 h-6" />
@@ -142,7 +142,7 @@ export const AuthScreen: React.FC = () => {
   return (
     <div className="min-h-dvh bg-[var(--nido-bg)] text-[var(--nido-text)] flex flex-col lg:grid lg:grid-cols-2">
       {/* Warm Editorial Visual Column */}
-      <div className="relative flex flex-col justify-between p-6 lg:p-12 bg-[var(--nido-sage-soft)]/60 border-b lg:border-b-0 lg:border-r border-[var(--nido-border)]">
+      <div className="relative flex flex-col justify-between p-6 pt-safe lg:p-12 bg-[var(--nido-sage-soft)]/60 border-b lg:border-b-0 lg:border-r border-[var(--nido-border)]">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <img
