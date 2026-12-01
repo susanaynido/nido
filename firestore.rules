@@ -189,6 +189,36 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidMedicalReport(data) {
+      return data.keys().hasAll(['dateISO', 'reportType', 'pageCount', 'thumbnailDataUrl', 'authorUid', 'authorRole', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['dateISO', 'reportType', 'title', 'notes', 'pageCount', 'thumbnailDataUrl', 'authorUid', 'authorRole', 'createdAt', 'updatedAt'])
+        && data.dateISO is string && data.dateISO.size() == 10
+        && data.reportType in [
+          'revision_pediatra', 'urgencias', 'alta_hospital', 'analitica_pruebas',
+          'vacunas', 'especialista', 'receta', 'otros'
+        ]
+        && (!('title' in data) || (data.title is string && data.title.size() <= 120))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.pageCount is int && data.pageCount >= 1 && data.pageCount <= 20
+        && data.thumbnailDataUrl is string && data.thumbnailDataUrl.size() >= 20 && data.thumbnailDataUrl.size() <= 120000
+        && isValidId(data.authorUid)
+        && isValidRole(data.authorRole)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMedicalReportPage(data) {
+      return data.keys().hasAll(['pageIndex', 'imageDataUrl', 'width', 'height', 'byteSize', 'authorUid', 'createdAt'])
+        && data.keys().hasOnly(['pageIndex', 'imageDataUrl', 'width', 'height', 'byteSize', 'authorUid', 'createdAt'])
+        && data.pageIndex is int && data.pageIndex >= 0 && data.pageIndex < 20
+        && data.imageDataUrl is string && data.imageDataUrl.size() >= 20 && data.imageDataUrl.size() <= 920000
+        && data.width is int && data.width >= 1 && data.width <= 5000
+        && data.height is int && data.height >= 1 && data.height <= 5000
+        && data.byteSize is int && data.byteSize >= 1 && data.byteSize <= 920000
+        && isValidId(data.authorUid)
+        && data.createdAt is timestamp;
+    }
+
     // 4. Collection rules
 
     match /users/{userId} {
@@ -426,6 +456,48 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['resolved', 'updatedAt'])
           && isFamilyMember(familyId);
         allow delete: if isVerified() && isValidId(familyId) && isValidId(alertId) && isFamilyMember(familyId);
+      }
+
+      match /medicalReports/{reportId} {
+        allow get: if isVerified() && isValidId(familyId) && isValidId(reportId) && isFamilyMember(familyId);
+        allow list: if isVerified() && isValidId(familyId) && isFamilyMember(familyId);
+        allow create: if isVerified()
+          && isValidId(familyId)
+          && isValidId(reportId)
+          && isValidMedicalReport(incoming())
+          && incoming().authorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isFamilyMember(familyId);
+        allow update: if isVerified()
+          && isValidId(familyId)
+          && isValidId(reportId)
+          && isValidMedicalReport(incoming())
+          && incoming().authorUid == existing().authorUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['dateISO', 'reportType', 'title', 'notes', 'pageCount', 'thumbnailDataUrl', 'updatedAt'])
+          && isFamilyMember(familyId);
+        allow delete: if isVerified() && isValidId(familyId) && isValidId(reportId) && isFamilyMember(familyId);
+
+        match /pages/{pageId} {
+          allow get: if isVerified() && isValidId(familyId) && isValidId(reportId) && isValidId(pageId) && isFamilyMember(familyId);
+          allow list: if isVerified() && isValidId(familyId) && isValidId(reportId) && isFamilyMember(familyId);
+          allow create: if isVerified()
+            && isValidId(familyId)
+            && isValidId(reportId)
+            && isValidId(pageId)
+            && isValidMedicalReportPage(incoming())
+            && incoming().authorUid == request.auth.uid
+            && incoming().createdAt == request.time
+            && isFamilyMember(familyId)
+            && (
+              exists(/databases/$(database)/documents/families/$(familyId)/medicalReports/$(reportId))
+              || existsAfter(/databases/$(database)/documents/families/$(familyId)/medicalReports/$(reportId))
+            );
+          allow update: if false;
+          allow delete: if isVerified() && isValidId(familyId) && isValidId(reportId) && isValidId(pageId) && isFamilyMember(familyId);
+        }
       }
     }
   }

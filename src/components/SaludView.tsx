@@ -18,6 +18,7 @@ import {
   getMadridDateKey,
 } from '@/src/lib/clinical';
 import { BABY_EMERGENCY_SIGNS } from '@/src/types/nido';
+import { MedicalReportsSection } from '@/src/components/MedicalReportsSection';
 
 export const SaludView: React.FC = () => {
   const {
@@ -107,6 +108,9 @@ export const SaludView: React.FC = () => {
           </a>
         </div>
       )}
+
+      {/* MEDICAL REPORTS SECTION */}
+      <MedicalReportsSection />
 
       {/* WEIGHT CARD & CHART */}
       <div className="rounded-3xl bg-[var(--nido-surface)] border border-[var(--nido-border)] p-5 space-y-4">

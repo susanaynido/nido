@@ -1,5 +1,6 @@
 import { jsPDF } from 'jspdf';
 import type {
+  ActiveSleepTimer,
   CareEvent,
   DeliveryType,
   FamilyDoc,
@@ -11,6 +12,106 @@ import type {
 import { POOP_COLORS } from '@/src/types/nido';
 
 export const TIMEZONE = 'Europe/Madrid';
+
+export interface SleepWindowSpec {
+  ageLabel: string;
+  minMins: number;
+  maxMins: number;
+  rangeLabel: string;
+}
+
+export const SLEEP_WINDOWS_TABLE: SleepWindowSpec[] = [
+  { ageLabel: '0-4 semanas', minMins: 35, maxMins: 60, rangeLabel: '35-60 min' },
+  { ageLabel: '1-2 meses', minMins: 60, maxMins: 90, rangeLabel: '60-90 min' },
+  { ageLabel: '2-3 meses', minMins: 75, maxMins: 105, rangeLabel: '75-105 min' },
+  { ageLabel: '3-4 meses', minMins: 75, maxMins: 120, rangeLabel: '1 h 15 min - 2 h' },
+  { ageLabel: '4-6 meses', minMins: 105, maxMins: 150, rangeLabel: '1 h 45 min - 2 h 30 min' },
+];
+
+export const SLEEP_CUES: string[] = [
+  'Bostezos',
+  'Mirada perdida',
+  'Frotarse los ojos',
+  'Ojos rojos',
+  'Irritabilidad',
+  'Girar la cara',
+];
+
+export function getSleepWindowForAge(dayOfLife: number): SleepWindowSpec {
+  if (dayOfLife <= 28) return SLEEP_WINDOWS_TABLE[0];
+  if (dayOfLife <= 60) return SLEEP_WINDOWS_TABLE[1];
+  if (dayOfLife <= 90) return SLEEP_WINDOWS_TABLE[2];
+  if (dayOfLife <= 120) return SLEEP_WINDOWS_TABLE[3];
+  return SLEEP_WINDOWS_TABLE[4];
+}
+
+export interface SleepWindowStatus {
+  isAwake: boolean;
+  lastWakeMs: number | null;
+  awakeMinutes: number | null;
+  window: SleepWindowSpec;
+  approachingEnd: boolean; // soft amber state, never red
+  within10MinOfEnd: boolean; // optional in-app reminder trigger
+  summaryLine: string;
+}
+
+export function computeSleepWindowStatus(
+  events: CareEvent[],
+  activeSleepTimer: ActiveSleepTimer | null | undefined,
+  dayOfLife: number,
+  nowMs = Date.now()
+): SleepWindowStatus {
+  const window = getSleepWindowForAge(dayOfLife);
+
+  if (activeSleepTimer) {
+    return {
+      isAwake: false,
+      lastWakeMs: null,
+      awakeMinutes: null,
+      window,
+      approachingEnd: false,
+      within10MinOfEnd: false,
+      summaryLine: `Durmiendo ahora · Ventana orientativa (${window.ageLabel}): ${window.rangeLabel}`,
+    };
+  }
+
+  let latestWakeMs: number | null = null;
+  for (const ev of events) {
+    if (ev.type !== 'sleep') continue;
+    const wakeMs = ev.endTimestampMs ?? ev.timestampMs;
+    if (wakeMs <= nowMs + 60_000 && (latestWakeMs === null || wakeMs > latestWakeMs)) {
+      latestWakeMs = wakeMs;
+    }
+  }
+
+  if (latestWakeMs === null) {
+    return {
+      isAwake: true,
+      lastWakeMs: null,
+      awakeMinutes: null,
+      window,
+      approachingEnd: false,
+      within10MinOfEnd: false,
+      summaryLine: `Ventana de sueño orientativa (${window.ageLabel}): ${window.rangeLabel}`,
+    };
+  }
+
+  const awakeMinutes = Math.max(0, Math.floor((nowMs - latestWakeMs) / 60_000));
+  const awakeText = formatDurationCompact(awakeMinutes * 60);
+  const approachingThreshold = Math.max(15, window.maxMins - 15);
+  const approachingEnd = awakeMinutes >= approachingThreshold;
+  const within10MinOfEnd = awakeMinutes >= Math.max(10, window.maxMins - 10) && awakeMinutes <= window.maxMins + 180;
+
+  return {
+    isAwake: true,
+    lastWakeMs: latestWakeMs,
+    awakeMinutes,
+    window,
+    approachingEnd,
+    within10MinOfEnd,
+    summaryLine: `Despierto desde hace ${awakeText} · Ventana orientativa: ${window.rangeLabel}`,
+  };
+}
 
 export function getMadridDateKey(ms: number): string {
   const parts = new Intl.DateTimeFormat('en-CA', {

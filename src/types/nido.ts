@@ -74,6 +74,7 @@ export interface NotificationPrefs {
   mamaCheckinReminder: boolean;
   medsReminder: boolean;
   appointmentsReminder: boolean;
+  sleepWindowAlert?: boolean;
 }
 
 export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
@@ -86,6 +87,7 @@ export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
   mamaCheckinReminder: true,
   medsReminder: true,
   appointmentsReminder: true,
+  sleepWindowAlert: true,
 };
 
 export interface UserProfile {
@@ -260,3 +262,50 @@ export const BABY_EMERGENCY_SIGNS: string[] = [
   'Llanto inconsolable, agudo o muy distinto al habitual',
   'Color amarillo en piel u ojos que aumenta o se extiende',
 ];
+
+export type MedicalReportType =
+  | 'revision_pediatra'
+  | 'urgencias'
+  | 'alta_hospital'
+  | 'analitica_pruebas'
+  | 'vacunas'
+  | 'especialista'
+  | 'receta'
+  | 'otros';
+
+export const MEDICAL_REPORT_TYPES: { id: MedicalReportType; label: string; shortLabel: string }[] = [
+  { id: 'revision_pediatra', label: 'Revisión pediatra', shortLabel: 'Pediatra' },
+  { id: 'urgencias', label: 'Urgencias', shortLabel: 'Urgencias' },
+  { id: 'alta_hospital', label: 'Informe de alta / hospital', shortLabel: 'Alta / hospital' },
+  { id: 'analitica_pruebas', label: 'Analítica / pruebas', shortLabel: 'Analítica' },
+  { id: 'vacunas', label: 'Vacunas', shortLabel: 'Vacunas' },
+  { id: 'especialista', label: 'Especialista', shortLabel: 'Especialista' },
+  { id: 'receta', label: 'Receta', shortLabel: 'Receta' },
+  { id: 'otros', label: 'Otros', shortLabel: 'Otros' },
+];
+
+export interface MedicalReport {
+  id: string;
+  dateISO: string; // YYYY-MM-DD
+  reportType: MedicalReportType;
+  title?: string;
+  notes?: string;
+  pageCount: number;
+  thumbnailDataUrl: string;
+  authorUid: string;
+  authorRole: ParentRole;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface MedicalReportPage {
+  id: string;
+  pageIndex: number;
+  imageDataUrl: string;
+  width: number;
+  height: number;
+  byteSize: number;
+  authorUid: string;
+  createdAt?: unknown;
+}
+

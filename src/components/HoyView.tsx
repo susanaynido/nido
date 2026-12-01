@@ -24,6 +24,8 @@ import {
   formatHHMM,
   formatTimerClock,
   getSuggestedFeedingText,
+  SLEEP_CUES,
+  SLEEP_WINDOWS_TABLE,
   toDatetimeLocalValue,
 } from '@/src/lib/clinical';
 import { POOP_COLORS, type BreastSide, type PoopColorId } from '@/src/types/nido';
@@ -50,6 +52,7 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
   const {
     family,
     summary24h,
+    sleepWindow,
     dayOfLife,
     nowMs,
     alerts,
@@ -281,36 +284,50 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
       {/* In-App Promoted Reminders (Fallback when push not available) */}
       {activeReminders.length > 0 && (
         <div className="space-y-2">
-          {activeReminders.slice(0, 2).map((rem) => (
-            <div
-              key={rem.id}
-              className="rounded-2xl bg-[var(--nido-sage-soft)] border border-[var(--nido-sage)]/30 p-3.5 flex items-center justify-between gap-3"
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  if (rem.kind === 'mama') onGoToTab('mama');
-                  else if (rem.kind === 'medicacion' || rem.kind === 'cita') onGoToTab('salud');
-                  else if (rem.kind === 'toma') void handleTapPecho();
-                  else handleTapPanal();
-                }}
-                className="text-left flex-1"
+          {activeReminders.slice(0, 2).map((rem) => {
+            const isSleepWin = rem.kind === 'sueno';
+            return (
+              <div
+                key={rem.id}
+                className={`rounded-2xl p-3.5 flex items-center justify-between gap-3 border ${
+                  isSleepWin
+                    ? 'bg-amber-500/10 border-amber-500/35'
+                    : 'bg-[var(--nido-sage-soft)] border-[var(--nido-sage)]/30'
+                }`}
               >
-                <p className="text-sm font-semibold text-[var(--nido-sage-strong)]">
-                  {rem.title}
-                </p>
-                <p className="text-xs text-[var(--nido-text-muted)] mt-0.5">{rem.body}</p>
-              </button>
-              <button
-                type="button"
-                onClick={() => dismissReminder(rem.id)}
-                aria-label="Descartar aviso"
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--nido-text-muted)]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (rem.kind === 'mama') onGoToTab('mama');
+                    else if (rem.kind === 'medicacion' || rem.kind === 'cita') onGoToTab('salud');
+                    else if (rem.kind === 'sueno') setSheet('sleep');
+                    else if (rem.kind === 'toma') void handleTapPecho();
+                    else handleTapPanal();
+                  }}
+                  className="text-left flex-1"
+                >
+                  <p
+                    className={`text-sm font-semibold ${
+                      isSleepWin
+                        ? 'text-amber-800 dark:text-amber-200'
+                        : 'text-[var(--nido-sage-strong)]'
+                    }`}
+                  >
+                    {rem.title}
+                  </p>
+                  <p className="text-xs text-[var(--nido-text-muted)] mt-0.5">{rem.body}</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => dismissReminder(rem.id)}
+                  aria-label="Descartar aviso"
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--nido-text-muted)]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -356,10 +373,30 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
         </div>
       )}
 
-      {/* Prominent Single-Line Status */}
-      {!activeFeed && (
-        <div className="rounded-2xl bg-[var(--nido-surface)] border border-[var(--nido-border)] px-4 py-3.5">
-          <p className="text-base font-semibold leading-snug">{statusLine}</p>
+      {/* Prominent Single-Line Status + Discreet Awake Window */}
+      {(!activeFeed || (!activeSleep && sleepWindow?.isAwake)) && (
+        <div className="rounded-2xl bg-[var(--nido-surface)] border border-[var(--nido-border)] px-4 py-3.5 space-y-1.5">
+          {!activeFeed && <p className="text-base font-semibold leading-snug">{statusLine}</p>}
+          {!activeSleep && sleepWindow?.isAwake && (
+            <button
+              type="button"
+              onClick={() => setSheet('sleep')}
+              className="w-full text-left block"
+            >
+              <p
+                className={`text-xs leading-snug ${
+                  sleepWindow.approachingEnd
+                    ? 'font-semibold text-amber-700 dark:text-amber-300'
+                    : 'text-[var(--nido-text-muted)]'
+                }`}
+              >
+                {sleepWindow.summaryLine}
+                {sleepWindow.approachingEnd
+                  ? ' · Puede empezar a tener sueño: fíjate en sus señales'
+                  : ''}
+              </p>
+            </button>
+          )}
         </div>
       )}
 
@@ -396,16 +433,23 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
           {trafficBadge(summary24h.feedStatus, summary24h.feedStatusLabel)}
         </div>
 
-        <div className="rounded-3xl bg-[var(--nido-surface)] border border-[var(--nido-border)] p-4 space-y-1.5">
-          <span className="text-xs font-medium text-[var(--nido-text-muted)] block">
-            Sueño · 24 h
-          </span>
+        <button
+          type="button"
+          onClick={() => setSheet('sleep')}
+          className="text-left rounded-3xl bg-[var(--nido-surface)] border border-[var(--nido-border)] p-4 space-y-1.5 active:scale-[0.99] transition-transform"
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-[var(--nido-text-muted)]">
+              Sueño · 24 h
+            </span>
+            <span className="text-xs text-[var(--nido-text-muted)]">Ventana y señales</span>
+          </div>
           <p className="text-xl font-bold tabular-nums">
             {formatDurationCompact(summary24h.sleepTotalSeconds)} · {summary24h.napCount}{' '}
             {summary24h.napCount === 1 ? 'siesta' : 'siestas'}
           </p>
           {trafficBadge(summary24h.sleepStatus, summary24h.sleepStatusLabel)}
-        </div>
+        </button>
       </div>
 
       {/* Fixed Safe Sleep Card */}
@@ -762,19 +806,57 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
 
       {/* SHEET: SLEEP */}
       {sheet === 'sleep' && (
-        <BottomSheet title="Registrar sueño" onClose={() => setSheet(null)}>
-          <div className="space-y-3">
-            <button
-              type="button"
-              onClick={async () => {
-                setSheet(null);
-                await startSleepTimer();
-              }}
-              className="w-full min-h-[58px] rounded-2xl bg-[var(--nido-sage)] text-white font-bold text-base flex items-center justify-center gap-2"
-            >
-              <Moon className="w-5 h-5" />
-              😴 Se ha dormido ahora
-            </button>
+        <BottomSheet title="Sueño y ventanas" onClose={() => setSheet(null)}>
+          <div className="space-y-3.5">
+            {/* Current awake & age wake window status (soft or amber, never red) */}
+            {sleepWindow && (
+              <div
+                className={`rounded-2xl border px-3.5 py-3 space-y-1 ${
+                  sleepWindow.approachingEnd
+                    ? 'bg-amber-500/10 border-amber-500/35 text-amber-800 dark:text-amber-200'
+                    : 'bg-[var(--nido-bg)] border-[var(--nido-border)] text-[var(--nido-text)]'
+                }`}
+              >
+                <p className="text-sm font-medium leading-snug">{sleepWindow.summaryLine}</p>
+                {sleepWindow.approachingEnd && (
+                  <p className="text-xs font-semibold">
+                    Puede empezar a tener sueño: fíjate en sus señales.
+                  </p>
+                )}
+                {!sleepWindow.lastWakeMs && !activeSleep && (
+                  <p className="text-xs text-[var(--nido-text-muted)]">
+                    En cuanto guardéis un sueño, calcularemos el tiempo despierto automáticamente.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {activeSleep ? (
+              <button
+                type="button"
+                onClick={async () => {
+                  setSheet(null);
+                  await stopSleepTimer();
+                }}
+                className="w-full min-h-[58px] rounded-2xl bg-[var(--nido-sage)] text-white font-bold text-base flex items-center justify-center gap-2"
+              >
+                <Sun className="w-5 h-5" />
+                Se ha despertado ({formatTimerClock(sleepElapsed)})
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={async () => {
+                  setSheet(null);
+                  await startSleepTimer();
+                }}
+                className="w-full min-h-[58px] rounded-2xl bg-[var(--nido-sage)] text-white font-bold text-base flex items-center justify-center gap-2"
+              >
+                <Moon className="w-5 h-5" />
+                😴 Se ha dormido ahora
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
@@ -787,6 +869,43 @@ export const HoyView: React.FC<{ onGoToTab: (t: 'salud' | 'mama') => void }> = (
               <Clock className="w-4 h-4" />
               Registrar sueño pasado (inicio y fin)
             </button>
+
+            {/* Info Card: Señales de sueño */}
+            <div className="rounded-2xl bg-[var(--nido-surface-muted)]/85 border border-[var(--nido-border)] p-3.5 space-y-2">
+              <p className="text-xs font-semibold text-[var(--nido-sage-strong)]">
+                Señales de sueño
+              </p>
+              <p className="text-xs font-medium text-[var(--nido-text)] leading-relaxed">
+                {SLEEP_CUES.join(' · ')}
+              </p>
+              <p className="text-xs text-[var(--nido-text-muted)] leading-relaxed">
+                Las ventanas son orientativas; guíate sobre todo por las señales de tu bebé. En las primeras semanas, comer y dormir a demanda es lo prioritario.
+              </p>
+              <details className="pt-1 border-t border-[var(--nido-border)]">
+                <summary className="text-xs font-medium text-[var(--nido-sage-strong)] cursor-pointer select-none py-1">
+                  Ver tabla orientativa por edad ({sleepWindow?.window.ageLabel ?? '0-4 semanas'})
+                </summary>
+                <div className="mt-1.5 space-y-1 text-xs">
+                  {SLEEP_WINDOWS_TABLE.map((row) => {
+                    const isCurrent = sleepWindow?.window.ageLabel === row.ageLabel;
+                    return (
+                      <div
+                        key={row.ageLabel}
+                        className={`flex items-center justify-between py-1 px-2 rounded-lg ${
+                          isCurrent
+                            ? 'bg-[var(--nido-sage-soft)] font-semibold text-[var(--nido-sage-strong)]'
+                            : 'text-[var(--nido-text-muted)]'
+                        }`}
+                      >
+                        <span>{row.ageLabel}</span>
+                        <span className="tabular-nums">{row.rangeLabel}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </details>
+            </div>
+
             <div className="rounded-2xl bg-[var(--nido-bg)] border border-[var(--nido-border)] p-3.5 text-xs text-[var(--nido-text-muted)] leading-relaxed">
               <strong>Sueño seguro:</strong> boca arriba, colchón firme, cuna sin almohadas ni peluches, en la habitación de los padres, sin exceso de abrigo ni humo.
             </div>

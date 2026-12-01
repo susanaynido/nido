@@ -34,6 +34,7 @@ export const SettingsAndInstallModal: React.FC<{
     family,
     members,
     profile,
+    medicalReports,
     updateNightMode,
     updateFamilyConfig,
     updateNotificationPrefs,
@@ -41,6 +42,7 @@ export const SettingsAndInstallModal: React.FC<{
     exportBackupJson,
     exportEventsCsv,
     importBackupJson,
+    downloadAllReportsZip,
     clearAllTestData,
     signOut,
   } = useNido();
@@ -59,10 +61,11 @@ export const SettingsAndInstallModal: React.FC<{
   const [hadTear, setHadTear] = useState(false);
   const [babySavedMsg, setBabySavedMsg] = useState(false);
 
-  // Backup import
+  // Backup import & zip export
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [backupStatus, setBackupStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [importing, setImporting] = useState(false);
+  const [downloadingZip, setDownloadingZip] = useState(false);
 
   // Test mode clear
   const [confirmClear, setConfirmClear] = useState(false);
@@ -455,6 +458,17 @@ export const SettingsAndInstallModal: React.FC<{
                 className="w-4 h-4 accent-[var(--nido-sage)]"
               />
             </label>
+            <label className="flex items-center justify-between min-h-[42px] gap-2 cursor-pointer">
+              <span>Aviso en la app al acercarse la ventana de sueño (~10 min antes)</span>
+              <input
+                type="checkbox"
+                checked={prefs.sleepWindowAlert ?? true}
+                onChange={(e) =>
+                  updateNotificationPrefs({ ...prefs, sleepWindowAlert: e.target.checked })
+                }
+                className="w-4 h-4 accent-[var(--nido-sage)] shrink-0"
+              />
+            </label>
           </div>
         </div>
 
@@ -546,6 +560,43 @@ export const SettingsAndInstallModal: React.FC<{
             </button>
           </div>
 
+          <button
+            type="button"
+            disabled={downloadingZip || medicalReports.length === 0}
+            onClick={async () => {
+              setDownloadingZip(true);
+              setBackupStatus(null);
+              try {
+                const res = await downloadAllReportsZip();
+                setBackupStatus({
+                  ok: true,
+                  text:
+                    res.count > 0
+                      ? `ZIP descargado con ${res.count} ${res.count === 1 ? 'informe médico' : 'informes médicos'}.`
+                      : 'No hay informes médicos guardados todavía.',
+                });
+              } catch (err) {
+                setBackupStatus({
+                  ok: false,
+                  text:
+                    err instanceof Error
+                      ? err.message
+                      : 'No se pudo generar el ZIP de informes médicos.',
+                });
+              } finally {
+                setDownloadingZip(false);
+              }
+            }}
+            className="w-full min-h-[46px] px-3 rounded-xl bg-[var(--nido-surface-muted)] text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-60"
+          >
+            <Download className="w-4 h-4 text-[var(--nido-sage)]" />
+            <span>
+              {downloadingZip
+                ? 'Preparando ZIP de informes...'
+                : `Descargar todos los informes (${medicalReports.length})`}
+            </span>
+          </button>
+
           <input
             ref={fileInputRef}
             type="file"
@@ -603,7 +654,7 @@ export const SettingsAndInstallModal: React.FC<{
           ) : (
             <div className="rounded-xl bg-[var(--nido-surface)] border border-red-500/40 p-3 space-y-2.5">
               <p className="text-xs font-medium leading-relaxed">
-                ¿Seguro? Se borrarán todas las tomas, pañales, sueño, pesos, medicación, banco de leche, alertas y cronómetros. Después podéis actualizar la fecha real de nacimiento arriba.
+                ¿Seguro? Se borrarán todas las tomas, pañales, sueño, pesos, medicación, banco de leche, informes médicos, alertas y cronómetros. Después podéis actualizar la fecha real de nacimiento arriba.
               </p>
               <div className="grid grid-cols-2 gap-2">
                 <button

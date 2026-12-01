@@ -187,6 +187,51 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["severity", "target", "title", "message", "resolved", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "MedicalReport": {
+      "title": "MedicalReport",
+      "description": "Informe médico del bebé (metadatos y miniatura; páginas a resolución completa en subcolección).",
+      "type": "object",
+      "properties": {
+        "dateISO": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "reportType": {
+          "type": "string",
+          "enum": [
+            "revision_pediatra",
+            "urgencias",
+            "alta_hospital",
+            "analitica_pruebas",
+            "vacunas",
+            "especialista",
+            "receta",
+            "otros"
+          ]
+        },
+        "title": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "pageCount": { "type": "number" },
+        "thumbnailDataUrl": { "type": "string", "minLength": 20, "maxLength": 120000 },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorRole": { "type": "string", "enum": ["mama", "papa"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["dateISO", "reportType", "pageCount", "thumbnailDataUrl", "authorUid", "authorRole", "createdAt", "updatedAt"]
+    },
+    "MedicalReportPage": {
+      "title": "MedicalReportPage",
+      "description": "Página individual comprimida de un informe médico (< 1 MiB por documento).",
+      "type": "object",
+      "properties": {
+        "pageIndex": { "type": "number" },
+        "imageDataUrl": { "type": "string", "minLength": 20, "maxLength": 920000 },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "byteSize": { "type": "number" },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["pageIndex", "imageDataUrl", "width", "height", "byteSize", "authorUid", "createdAt"]
     }
   },
   "firestore": {
@@ -225,6 +270,14 @@
     "/families/{familyId}/alerts/{alertId}": {
       "schema": { "$ref": "#/entities/FamilyAlert" },
       "description": "Alertas clínicas compartidas entre ambos móviles."
+    },
+    "/families/{familyId}/medicalReports/{reportId}": {
+      "schema": { "$ref": "#/entities/MedicalReport" },
+      "description": "Informes médicos del bebé (metadatos y miniatura rápida para la lista)."
+    },
+    "/families/{familyId}/medicalReports/{reportId}/pages/{pageId}": {
+      "schema": { "$ref": "#/entities/MedicalReportPage" },
+      "description": "Páginas individuales comprimidas (< 700 KB) de cada informe médico."
     }
   }
 }

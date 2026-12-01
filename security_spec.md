@@ -21,3 +21,6 @@
 10. ID de documento inválido (`../evil` o > 128 chars) en `/families/fam1/events/{eventId}` → `PERMISSION_DENIED`.
 11. Timestamp manipulado (`createdAt` en el pasado distinto de `request.time`) al crear evento → `PERMISSION_DENIED`.
 12. Cambio de `authorUid` o `createdAt` al actualizar un evento existente → `PERMISSION_DENIED`.
+13. Lectura o creación de informe médico (`/families/fam1/medicalReports/{id}`) o de una página (`/pages/{pageId}`) por un usuario externo a `memberUids` → `PERMISSION_DENIED`.
+14. Página de informe médico con `imageDataUrl` > 920000 bytes o `pageCount` > 20 → `PERMISSION_DENIED`.
+

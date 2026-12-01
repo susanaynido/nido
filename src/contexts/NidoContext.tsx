@@ -17,6 +17,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   onSnapshot,
   query,
   serverTimestamp,
@@ -25,6 +26,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
+import JSZip from 'jszip';
 import {
   auth,
   db,
@@ -34,13 +36,18 @@ import {
 } from '@/src/lib/firebase';
 import {
   compute24hSummary,
+  computeSleepWindowStatus,
+  formatDurationCompact,
   getDayOfLife,
   getMadridDateKey,
   getMadridHour,
+  type SleepWindowStatus,
   type Summary24h,
 } from '@/src/lib/clinical';
+import { dataUrlToBlob, type CompressedReportImage } from '@/src/lib/imageCompression';
 import {
   DEFAULT_NOTIFICATION_PREFS,
+  MEDICAL_REPORT_TYPES,
   type ActiveFeedingTimer,
   type ActiveSleepTimer,
   type BreastSide,
@@ -52,6 +59,9 @@ import {
   type FamilyMember,
   type FeedingType,
   type MamaCheckin,
+  type MedicalReport,
+  type MedicalReportPage,
+  type MedicalReportType,
   type MilkStashItem,
   type NightModePref,
   type NotificationPrefs,
@@ -72,7 +82,7 @@ export interface InAppReminder {
   id: string;
   title: string;
   body: string;
-  kind: 'toma' | 'panal' | 'medicacion' | 'mama' | 'cita';
+  kind: 'toma' | 'panal' | 'medicacion' | 'mama' | 'cita' | 'sueno';
 }
 
 interface CreateFamilyInput {
@@ -99,7 +109,9 @@ interface NidoContextValue {
   milkStash: MilkStashItem[];
   schedules: ScheduleItem[];
   alerts: FamilyAlert[];
+  medicalReports: MedicalReport[];
   summary24h: Summary24h | null;
+  sleepWindow: SleepWindowStatus | null;
   dayOfLife: number;
   isDark: boolean;
   nowMs: number;
@@ -168,6 +180,18 @@ interface NidoContextValue {
   ) => Promise<void>;
   resolveAlert: (id: string) => Promise<void>;
 
+  // Medical Reports
+  addMedicalReport: (input: {
+    dateISO: string;
+    reportType: MedicalReportType;
+    title?: string;
+    notes?: string;
+    pages: CompressedReportImage[];
+  }) => Promise<string | null>;
+  fetchMedicalReportPages: (reportId: string) => Promise<MedicalReportPage[]>;
+  deleteMedicalReport: (reportId: string) => Promise<void>;
+  downloadAllReportsZip: () => Promise<{ count: number }>;
+
   // Backup & Test Mode Reset
   exportBackupJson: () => void;
   exportEventsCsv: () => void;
@@ -204,6 +228,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [milkStash, setMilkStash] = useState<MilkStashItem[]>([]);
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
   const [alerts, setAlerts] = useState<FamilyAlert[]>([]);
+  const [medicalReports, setMedicalReports] = useState<MedicalReport[]>([]);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [toast, setToast] = useState<UndoToastState | null>(null);
@@ -262,6 +287,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setMilkStash([]);
         setSchedules([]);
         setAlerts([]);
+        setMedicalReports([]);
         setFamilyLoading(false);
       }
     });
@@ -403,6 +429,20 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       (err) => handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/alerts`)
     );
 
+    const unsubMedicalReports = onSnapshot(
+      collection(db, 'families', activeFamilyId, 'medicalReports'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<MedicalReport, 'id'>),
+        }));
+        list.sort((a, b) => b.dateISO.localeCompare(a.dateISO) || b.id.localeCompare(a.id));
+        setMedicalReports(list);
+      },
+      (err) =>
+        handleFirestoreError(err, OperationType.LIST, `families/${activeFamilyId}/medicalReports`)
+    );
+
     return () => {
       unsubFam();
       unsubMembers();
@@ -412,6 +452,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       unsubMilk();
       unsubSchedules();
       unsubAlerts();
+      unsubMedicalReports();
     };
   }, [authReady, user, activeFamilyId]);
 
@@ -431,6 +472,11 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!family) return null;
     return compute24hSummary(events, family, nowMs);
   }, [events, family, nowMs]);
+
+  const sleepWindow = useMemo(() => {
+    if (!family) return null;
+    return computeSleepWindowStatus(events, family.activeSleepTimer, dayOfLife, nowMs);
+  }, [events, family, dayOfLife, nowMs]);
 
   const myRole: ParentRole = useMemo(() => {
     if (profile?.role) return profile.role;
@@ -531,8 +577,32 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     }
 
+    // 6. Optional in-app sleep window reminder (~10 min before window ends, never Web Push)
+    if (
+      (prefs.sleepWindowAlert ?? true) &&
+      sleepWindow?.isAwake &&
+      sleepWindow.lastWakeMs &&
+      sleepWindow.within10MinOfEnd
+    ) {
+      list.push({
+        id: `sueno-${Math.floor(sleepWindow.lastWakeMs / 60000)}`,
+        kind: 'sueno',
+        title: 'Se acerca el final de la ventana de sueño',
+        body: `Despierto desde hace ${formatDurationCompact((sleepWindow.awakeMinutes ?? 0) * 60)} · Fíjate en sus señales de sueño.`,
+      });
+    }
+
     return list.filter((r) => !dismissedReminderIds.includes(r.id));
-  }, [family, summary24h, profile?.notificationPrefs, nowMs, schedules, mamaCheckins, dismissedReminderIds]);
+  }, [
+    family,
+    summary24h,
+    sleepWindow,
+    profile?.notificationPrefs,
+    nowMs,
+    schedules,
+    mamaCheckins,
+    dismissedReminderIds,
+  ]);
 
   // Fire browser Notification when a new reminder or red alert appears (if permission granted)
   useEffect(() => {
@@ -554,6 +624,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     for (const r of activeReminders) {
+      if (r.kind === 'sueno') continue; // Solo aviso dentro de la app, no notificación push
       triggerNotif(r.id, `Nido · ${r.title}`, r.body);
     }
     for (const a of alerts.filter((x) => !x.resolved && x.severity === 'red')) {
@@ -1398,6 +1469,187 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [family]
   );
 
+  const addMedicalReport = useCallback(
+    async (input: {
+      dateISO: string;
+      reportType: MedicalReportType;
+      title?: string;
+      notes?: string;
+      pages: CompressedReportImage[];
+    }): Promise<string | null> => {
+      if (!user || !family) return null;
+      if (!input.pages.length || input.pages.length > 20) {
+        throw new Error('Cada informe debe tener entre 1 y 20 páginas.');
+      }
+      const reportId = makeId('rep_');
+      const cleanTitle = input.title?.trim().slice(0, 120);
+      const cleanNotes = input.notes?.trim().slice(0, 800);
+
+      const parentPayload: Record<string, unknown> = {
+        dateISO: input.dateISO.slice(0, 10),
+        reportType: input.reportType,
+        pageCount: input.pages.length,
+        thumbnailDataUrl: input.pages[0].thumbnailDataUrl.slice(0, 119000),
+        authorUid: user.uid,
+        authorRole: myRole,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (cleanTitle) parentPayload.title = cleanTitle;
+      if (cleanNotes) parentPayload.notes = cleanNotes;
+
+      try {
+        await setDoc(doc(db, 'families', family.id, 'medicalReports', reportId), parentPayload);
+      } catch (err) {
+        handleFirestoreError(
+          err,
+          OperationType.CREATE,
+          `families/${family.id}/medicalReports/${reportId}`
+        );
+      }
+
+      // Write compressed pages in small chunks (< 4 MB per batch)
+      for (let i = 0; i < input.pages.length; i += 4) {
+        const batch = writeBatch(db);
+        const slice = input.pages.slice(i, i + 4);
+        slice.forEach((pg, offset) => {
+          const idx = i + offset;
+          const pageId = `p_${String(idx + 1).padStart(2, '0')}_${makeId('')}`;
+          batch.set(doc(db, 'families', family.id, 'medicalReports', reportId, 'pages', pageId), {
+            pageIndex: idx,
+            imageDataUrl: pg.imageDataUrl,
+            width: pg.width,
+            height: pg.height,
+            byteSize: pg.byteSize,
+            authorUid: user.uid,
+            createdAt: serverTimestamp(),
+          });
+        });
+        try {
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(
+            err,
+            OperationType.CREATE,
+            `families/${family.id}/medicalReports/${reportId}/pages`
+          );
+        }
+      }
+
+      return reportId;
+    },
+    [user, family, myRole]
+  );
+
+  const fetchMedicalReportPages = useCallback(
+    async (reportId: string): Promise<MedicalReportPage[]> => {
+      if (!family) return [];
+      try {
+        const snap = await getDocs(
+          collection(db, 'families', family.id, 'medicalReports', reportId, 'pages')
+        );
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<MedicalReportPage, 'id'>),
+        }));
+        list.sort((a, b) => a.pageIndex - b.pageIndex);
+        return list;
+      } catch (err) {
+        handleFirestoreError(
+          err,
+          OperationType.LIST,
+          `families/${family.id}/medicalReports/${reportId}/pages`
+        );
+      }
+    },
+    [family]
+  );
+
+  const deleteMedicalReport = useCallback(
+    async (reportId: string): Promise<void> => {
+      if (!family) return;
+      try {
+        const pagesSnap = await getDocs(
+          collection(db, 'families', family.id, 'medicalReports', reportId, 'pages')
+        );
+        const ops: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+        for (const pDoc of pagesSnap.docs) {
+          ops.push((b) => b.delete(pDoc.ref));
+        }
+        ops.push((b) => b.delete(doc(db, 'families', family.id, 'medicalReports', reportId)));
+
+        for (let i = 0; i < ops.length; i += 350) {
+          const batch = writeBatch(db);
+          for (const applyOp of ops.slice(i, i + 350)) {
+            applyOp(batch);
+          }
+          await batch.commit();
+        }
+      } catch (err) {
+        handleFirestoreError(
+          err,
+          OperationType.DELETE,
+          `families/${family.id}/medicalReports/${reportId}`
+        );
+      }
+    },
+    [family]
+  );
+
+  const downloadAllReportsZip = useCallback(async (): Promise<{ count: number }> => {
+    if (!family || medicalReports.length === 0) return { count: 0 };
+
+    const sanitizeSegment = (val: string) =>
+      val
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 40) || 'informe';
+
+    const zip = new JSZip();
+    const usedFolders = new Map<string, number>();
+
+    for (const rep of medicalReports) {
+      const typeLabel =
+        MEDICAL_REPORT_TYPES.find((t) => t.id === rep.reportType)?.shortLabel ?? rep.reportType;
+      const baseFolder = `${rep.dateISO}_${sanitizeSegment(typeLabel)}${
+        rep.title ? `_${sanitizeSegment(rep.title)}` : ''
+      }`;
+      const seen = usedFolders.get(baseFolder) ?? 0;
+      usedFolders.set(baseFolder, seen + 1);
+      const folderName = seen > 0 ? `${baseFolder}_${seen + 1}` : baseFolder;
+      const folder = zip.folder(folderName);
+      if (!folder) continue;
+
+      if (rep.title || rep.notes) {
+        const infoLines = [
+          `Fecha: ${rep.dateISO}`,
+          `Tipo: ${MEDICAL_REPORT_TYPES.find((t) => t.id === rep.reportType)?.label ?? rep.reportType}`,
+          ...(rep.title ? [`Título: ${rep.title}`] : []),
+          ...(rep.notes ? [`Notas: ${rep.notes}`] : []),
+          `Registrado por: ${rep.authorRole === 'mama' ? 'Mamá' : 'Papá'}`,
+        ];
+        folder.file('datos_informe.txt', infoLines.join('\n'));
+      }
+
+      const pages = await fetchMedicalReportPages(rep.id);
+      pages.forEach((pg, idx) => {
+        const fileName = `pagina_${String(idx + 1).padStart(2, '0')}.jpg`;
+        folder.file(fileName, dataUrlToBlob(pg.imageDataUrl));
+      });
+    }
+
+    const blob = await zip.generateAsync({ type: 'blob' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Nido_informes_${sanitizeSegment(family.babyName)}_${getMadridDateKey(Date.now())}.zip`;
+    a.click();
+    URL.revokeObjectURL(url);
+    return { count: medicalReports.length };
+  }, [family, medicalReports, fetchMedicalReportPages]);
+
   const exportBackupJson = useCallback(() => {
     if (!family) return;
     const payload = {
@@ -1745,6 +1997,22 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       deletedCount += 1;
     }
 
+    for (const rep of medicalReports) {
+      try {
+        const pagesSnap = await getDocs(
+          collection(db, 'families', family.id, 'medicalReports', rep.id, 'pages')
+        );
+        for (const pDoc of pagesSnap.docs) {
+          ops.push((b) => b.delete(pDoc.ref));
+          deletedCount += 1;
+        }
+      } catch {
+        // Proceed with deleting parent doc if pages unreadable
+      }
+      ops.push((b) => b.delete(doc(db, 'families', family.id, 'medicalReports', rep.id)));
+      deletedCount += 1;
+    }
+
     ops.push((b) =>
       b.update(doc(db, 'families', family.id), {
         activeFeedingTimer: null,
@@ -1768,7 +2036,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     return { deletedCount, partnerCheckinsRemaining };
-  }, [user, family, events, mamaCheckins, milkStash, schedules, alerts]);
+  }, [user, family, events, mamaCheckins, milkStash, schedules, alerts, medicalReports]);
 
   const value: NidoContextValue = {
     authReady,
@@ -1782,7 +2050,9 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     milkStash,
     schedules,
     alerts,
+    medicalReports,
     summary24h,
+    sleepWindow,
     dayOfLife,
     isDark,
     nowMs,
@@ -1820,6 +2090,10 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     deleteSchedule,
     createFamilyAlert,
     resolveAlert,
+    addMedicalReport,
+    fetchMedicalReportPages,
+    deleteMedicalReport,
+    downloadAllReportsZip,
     exportBackupJson,
     exportEventsCsv,
     importBackupJson,
