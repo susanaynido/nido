@@ -66,6 +66,8 @@ export const FEEDING_TAGS: { id: FeedingTag; label: string }[] = [
 
 export interface NotificationPrefs {
   enabled: boolean;
+  pausedInApp?: boolean;
+  feedingReminderEnabled?: boolean;
   feedingIntervalHours: number;
   quietHoursEnabled: boolean;
   quietStart: string;
@@ -78,7 +80,9 @@ export interface NotificationPrefs {
 }
 
 export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
-  enabled: false,
+  enabled: true,
+  pausedInApp: false,
+  feedingReminderEnabled: true,
   feedingIntervalHours: 3,
   quietHoursEnabled: true,
   quietStart: '23:00',

@@ -858,7 +858,12 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     })();
 
     // 1. Feeding interval reminder
-    if (summary24h.lastFeedMs && !family.activeFeedingTimer && !isQuietTime) {
+    if (
+      (prefs.feedingReminderEnabled ?? true) &&
+      summary24h.lastFeedMs &&
+      !family.activeFeedingTimer &&
+      !isQuietTime
+    ) {
       const hoursSince = (nowMs - summary24h.lastFeedMs) / (1000 * 60 * 60);
       if (hoursSince >= prefs.feedingIntervalHours) {
         list.push({
@@ -963,6 +968,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     if (typeof window === 'undefined' || !('Notification' in window)) return;
     if (Notification.permission !== 'granted') return;
+    if (profile?.notificationPrefs?.pausedInApp === true) return;
 
     const triggerNotif = (id: string, title: string, body: string) => {
       if (lastNotifiedRef.current[id]) return;
@@ -985,7 +991,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     for (const a of alerts.filter((x) => !x.resolved && x.severity === 'red')) {
       triggerNotif(`alert-${a.id}`, `Nido · ALERTA: ${a.title}`, a.message);
     }
-  }, [activeReminders, alerts]);
+  }, [activeReminders, alerts, profile?.notificationPrefs]);
 
   const dismissReminder = useCallback((id: string) => {
     setDismissedReminderIds((prev) => [...prev, id]);
@@ -1325,6 +1331,7 @@ export const NidoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const nextPrefs: NotificationPrefs = {
         ...(profile?.notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS),
         enabled: true,
+        pausedInApp: false,
       };
       try {
         await setDoc(

@@ -1,9 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Baby,
   Bell,
+  BellOff,
   Check,
+  CheckCircle2,
   Copy,
   DatabaseBackup,
   Download,
@@ -11,6 +13,7 @@ import {
   LogOut,
   Moon,
   Share2,
+  Smartphone,
   Sun,
   Trash2,
   Upload,
@@ -26,6 +29,59 @@ import {
   type DeliveryType,
   type NightModePref,
 } from '@/src/types/nido';
+
+type BrowserNotifPermission = 'default' | 'granted' | 'denied' | 'unsupported';
+
+function readBrowserNotificationPermission(): BrowserNotifPermission {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  const p = window.Notification.permission;
+  if (p === 'granted' || p === 'denied' || p === 'default') return p;
+  return 'default';
+}
+
+function detectDeviceEnvironment() {
+  if (typeof window === 'undefined') {
+    return { isIOS: false, isAndroid: false, isStandalone: false };
+  }
+  const ua = window.navigator.userAgent.toLowerCase();
+  const isIOS =
+    /iphone|ipad|ipod/.test(ua) ||
+    (window.navigator.platform === 'MacIntel' && window.navigator.maxTouchPoints > 1);
+  const isAndroid = /android/.test(ua);
+  const isStandalone =
+    window.matchMedia('(display-mode: standalone)').matches ||
+    (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+  return { isIOS, isAndroid, isStandalone };
+}
+
+const ToggleSwitch: React.FC<{
+  checked: boolean;
+  disabled?: boolean;
+  label: string;
+  onChange: () => void;
+}> = ({ checked, disabled = false, label, onChange }) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    aria-label={label}
+    disabled={disabled}
+    onClick={onChange}
+    className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--nido-sage)] disabled:opacity-50 ${
+      checked
+        ? 'bg-[var(--nido-sage)] border-[var(--nido-sage)]'
+        : 'bg-[var(--nido-surface-muted)] border-[var(--nido-border)]'
+    }`}
+  >
+    <span
+      className={`inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
+        checked ? 'translate-x-6' : 'translate-x-1'
+      }`}
+    />
+  </button>
+);
 
 export const SettingsAndInstallModal: React.FC<{
   open: boolean;
@@ -51,8 +107,13 @@ export const SettingsAndInstallModal: React.FC<{
   useHistoryBack(open, onClose);
 
   const [copied, setCopied] = useState(false);
+  const [notifPermission, setNotifPermission] = useState<BrowserNotifPermission>(() =>
+    readBrowserNotificationPermission()
+  );
+  const [requestingNotif, setRequestingNotif] = useState(false);
   const [notifMsg, setNotifMsg] = useState<string | null>(null);
   const [showInstallGuide, setShowInstallGuide] = useState(false);
+  const prevPermissionRef = useRef<BrowserNotifPermission>(notifPermission);
 
   // Editable baby config
   const [editBabyOpen, setEditBabyOpen] = useState(false);
@@ -76,6 +137,61 @@ export const SettingsAndInstallModal: React.FC<{
   const [clearing, setClearing] = useState(false);
   const [clearMsg, setClearMsg] = useState<string | null>(null);
 
+  const syncBrowserPermission = useCallback(() => {
+    const next = readBrowserNotificationPermission();
+    const prev = prevPermissionRef.current;
+    prevPermissionRef.current = next;
+    setNotifPermission(next);
+
+    if (next === 'granted' && prev !== 'granted') {
+      setNotifMsg(null);
+      const currentPrefs = profile?.notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS;
+      if (!currentPrefs.enabled || currentPrefs.pausedInApp) {
+        void updateNotificationPrefs({ ...currentPrefs, enabled: true, pausedInApp: false });
+      }
+    }
+  }, [profile?.notificationPrefs, updateNotificationPrefs]);
+
+  useEffect(() => {
+    if (!open) return;
+    syncBrowserPermission();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncBrowserPermission();
+      }
+    };
+
+    window.addEventListener('focus', syncBrowserPermission);
+    window.addEventListener('pageshow', syncBrowserPermission);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    let permStatus: PermissionStatus | null = null;
+    let cancelled = false;
+    if (typeof navigator !== 'undefined' && 'permissions' in navigator && navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: 'notifications' as PermissionName })
+        .then((status) => {
+          if (cancelled) return;
+          permStatus = status;
+          permStatus.onchange = syncBrowserPermission;
+        })
+        .catch(() => {
+          // Safari iOS may reject permissions.query({ name: 'notifications' })
+        });
+    }
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', syncBrowserPermission);
+      window.removeEventListener('pageshow', syncBrowserPermission);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (permStatus) {
+        permStatus.onchange = null;
+      }
+    };
+  }, [open, syncBrowserPermission]);
+
   useEffect(() => {
     if (!family || !open) return;
     setBabyName(family.babyName);
@@ -88,11 +204,45 @@ export const SettingsAndInstallModal: React.FC<{
     setConfirmClear(false);
     setClearMsg(null);
     setBackupStatus(null);
+    setNotifMsg(null);
   }, [family, open]);
 
   if (!open || !family) return null;
 
   const prefs = profile?.notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS;
+  const { isIOS, isAndroid, isStandalone } = detectDeviceEnvironment();
+  const masterSwitchOn = notifPermission === 'granted' && !(prefs.pausedInApp ?? false);
+
+  const handleRequestNotifications = async () => {
+    setRequestingNotif(true);
+    setNotifMsg(null);
+    try {
+      const res = await enablePushNotifications();
+      const updatedPerm = readBrowserNotificationPermission();
+      prevPermissionRef.current = updatedPerm;
+      setNotifPermission(updatedPerm);
+      if (!res.granted && updatedPerm === 'default' && res.reason) {
+        setNotifMsg(res.reason);
+      }
+    } finally {
+      setRequestingNotif(false);
+    }
+  };
+
+  const handleMasterSwitchToggle = async () => {
+    if (notifPermission === 'default') {
+      await handleRequestNotifications();
+      return;
+    }
+    if (notifPermission === 'granted') {
+      const nextActive = !masterSwitchOn;
+      await updateNotificationPrefs({
+        ...prefs,
+        enabled: nextActive,
+        pausedInApp: !nextActive,
+      });
+    }
+  };
   const inviteUrl = `${window.location.origin}${import.meta.env.BASE_URL}?codigo=${family.inviteCode}`;
 
   const handleCopyInvite = async () => {
@@ -384,97 +534,282 @@ export const SettingsAndInstallModal: React.FC<{
         </div>
 
         {/* Notifications & Reminders */}
-        <div className="rounded-2xl border border-[var(--nido-border)] p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Bell className="w-4 h-4 text-[var(--nido-sage)]" />
-              <h3 className="text-sm font-semibold">Notificaciones y recordatorios</h3>
+        <div className="rounded-2xl border border-[var(--nido-border)] p-4 space-y-3.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {notifPermission === 'granted' ? (
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              ) : notifPermission === 'denied' ? (
+                <BellOff className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
+              ) : (
+                <Bell className="w-5 h-5 text-[var(--nido-sage)] shrink-0" />
+              )}
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold">Notificaciones</h3>
+                <p
+                  className={`text-xs ${
+                    notifPermission === 'granted'
+                      ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                      : notifPermission === 'denied'
+                        ? 'text-amber-700 dark:text-amber-400 font-medium'
+                        : 'text-[var(--nido-text-muted)]'
+                  }`}
+                >
+                  {notifPermission === 'granted'
+                    ? masterSwitchOn
+                      ? 'Permitidas y activas en este móvil'
+                      : 'Permitidas en el móvil (avisos en pausa)'
+                    : notifPermission === 'denied'
+                      ? 'Bloqueadas en el navegador'
+                      : notifPermission === 'unsupported'
+                        ? 'No disponibles en este navegador'
+                        : 'Pendiente de activar'}
+                </p>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={async () => {
-                const res = await enablePushNotifications();
-                setNotifMsg(
-                  res.granted
-                    ? 'Permiso de notificaciones activado.'
-                    : res.reason || 'No se pudo activar. En iPhone añade antes la app a pantalla de inicio.'
-                );
-              }}
-              className="min-h-[40px] px-3 rounded-xl bg-[var(--nido-sage)] text-white text-xs font-semibold"
-            >
-              Activar avisos
-            </button>
-          </div>
-          {notifMsg && (
-            <p className="text-xs text-[var(--nido-sage-strong)] bg-[var(--nido-sage-soft)] p-2.5 rounded-xl">
-              {notifMsg}
-            </p>
-          )}
-          <div className="space-y-2.5 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <span>Recordar toma tras</span>
-              <select
-                value={prefs.feedingIntervalHours}
-                onChange={(e) =>
-                  updateNotificationPrefs({
-                    ...prefs,
-                    feedingIntervalHours: Number(e.target.value),
-                  })
+
+            <div className="min-h-[44px] flex items-center shrink-0">
+              <ToggleSwitch
+                checked={masterSwitchOn}
+                disabled={
+                  requestingNotif ||
+                  notifPermission === 'denied' ||
+                  notifPermission === 'unsupported'
                 }
-                className="min-h-[40px] rounded-xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-2.5 font-semibold"
+                label="Interruptor de notificaciones"
+                onChange={handleMasterSwitchToggle}
+              />
+            </div>
+          </div>
+
+          {notifPermission === 'default' && (
+            <div className="space-y-2">
+              <button
+                type="button"
+                disabled={requestingNotif}
+                onClick={handleRequestNotifications}
+                className="w-full min-h-[46px] px-4 rounded-xl bg-[var(--nido-sage)] text-white text-sm font-semibold flex items-center justify-center gap-2 active:scale-[0.99] transition-transform disabled:opacity-60"
               >
-                <option value={2}>2 horas</option>
-                <option value={2.5}>2,5 horas</option>
-                <option value={3}>3 horas</option>
-                <option value={3.5}>3,5 horas</option>
-                <option value={4}>4 horas</option>
-              </select>
+                <Bell className="w-4 h-4" />
+                <span>{requestingNotif ? 'Solicitando permiso...' : 'Activar notificaciones'}</span>
+              </button>
+              {notifMsg && (
+                <p className="text-xs text-[var(--nido-text-muted)] bg-[var(--nido-surface-muted)] p-2.5 rounded-xl">
+                  {notifMsg}
+                </p>
+              )}
             </div>
-            <label className="flex items-center justify-between min-h-[42px] cursor-pointer">
-              <span>Silenciar aviso de toma de noche (23:00–07:00)</span>
-              <input
-                type="checkbox"
-                checked={prefs.quietHoursEnabled}
-                onChange={(e) =>
-                  updateNotificationPrefs({ ...prefs, quietHoursEnabled: e.target.checked })
-                }
-                className="w-4 h-4 accent-[var(--nido-sage)]"
-              />
-            </label>
-            <label className="flex items-center justify-between min-h-[42px] cursor-pointer">
-              <span>Aviso pañales a media tarde</span>
-              <input
-                type="checkbox"
-                checked={prefs.diaperAfternoonAlert}
-                onChange={(e) =>
-                  updateNotificationPrefs({ ...prefs, diaperAfternoonAlert: e.target.checked })
-                }
-                className="w-4 h-4 accent-[var(--nido-sage)]"
-              />
-            </label>
-            <label className="flex items-center justify-between min-h-[42px] cursor-pointer">
-              <span>Recordatorio check-in de Mamá</span>
-              <input
-                type="checkbox"
-                checked={prefs.mamaCheckinReminder}
-                onChange={(e) =>
-                  updateNotificationPrefs({ ...prefs, mamaCheckinReminder: e.target.checked })
-                }
-                className="w-4 h-4 accent-[var(--nido-sage)]"
-              />
-            </label>
-            <label className="flex items-center justify-between min-h-[42px] gap-2 cursor-pointer">
-              <span>Aviso en la app al acercarse la ventana de sueño (~10 min antes)</span>
-              <input
-                type="checkbox"
-                checked={prefs.sleepWindowAlert ?? true}
-                onChange={(e) =>
-                  updateNotificationPrefs({ ...prefs, sleepWindowAlert: e.target.checked })
-                }
-                className="w-4 h-4 accent-[var(--nido-sage)] shrink-0"
-              />
-            </label>
-          </div>
+          )}
+
+          {notifPermission === 'denied' && (
+            <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3.5 space-y-2.5 text-xs leading-relaxed">
+              <p className="font-medium text-[var(--nido-text)]">
+                Las notificaciones están bloqueadas. El móvil no permite volver a preguntar desde la app; actívalas manualmente así:
+              </p>
+
+              {(isIOS || (!isIOS && !isAndroid)) && (
+                <div className="rounded-lg bg-[var(--nido-surface)]/80 border border-[var(--nido-border)] p-2.5 space-y-1">
+                  <p className="font-semibold flex items-center gap-1.5 text-[var(--nido-text)]">
+                    <Smartphone className="w-3.5 h-3.5 text-[var(--nido-sage)] shrink-0" />
+                    <span>En iPhone</span>
+                  </p>
+                  <p className="text-[var(--nido-text-muted)]">
+                    <strong>Ajustes del iPhone</strong> → <strong>Notificaciones</strong> → <strong>Nido</strong> → <strong>Permitir notificaciones</strong>. Si no aparece, elimina la app de la pantalla de inicio y vuelve a añadirla desde Safari.
+                  </p>
+                </div>
+              )}
+
+              {(isAndroid || (!isIOS && !isAndroid)) && (
+                <div className="rounded-lg bg-[var(--nido-surface)]/80 border border-[var(--nido-border)] p-2.5 space-y-1">
+                  <p className="font-semibold flex items-center gap-1.5 text-[var(--nido-text)]">
+                    <Smartphone className="w-3.5 h-3.5 text-[var(--nido-sage)] shrink-0" />
+                    <span>En Android</span>
+                  </p>
+                  <p className="text-[var(--nido-text-muted)]">
+                    Mantén pulsado el icono de <strong>Nido</strong> → <strong>Información de la app</strong> → <strong>Notificaciones</strong> → activar.
+                  </p>
+                </div>
+              )}
+
+              {!isIOS && !isAndroid && (
+                <p className="text-[var(--nido-text-muted)]">
+                  En ordenador: pulsa el icono junto a la dirección web arriba y cambia <strong>Notificaciones</strong> a <strong>Permitir</strong>.
+                </p>
+              )}
+
+              <p className="text-[11px] text-[var(--nido-text-muted)]">
+                Al volver a Nido después de activarlas, el estado se actualizará automáticamente.
+              </p>
+            </div>
+          )}
+
+          {notifPermission === 'unsupported' && (
+            <div className="rounded-xl bg-[var(--nido-surface-muted)] p-3 space-y-2 text-xs text-[var(--nido-text-muted)] leading-relaxed">
+              {isIOS && !isStandalone ? (
+                <>
+                  <p>
+                    En iPhone, las notificaciones solo funcionan al abrir Nido desde el icono añadido a tu pantalla de inicio (<strong>Safari → Compartir → Añadir a pantalla de inicio</strong>).
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setShowInstallGuide(true)}
+                    className="w-full min-h-[44px] rounded-xl bg-[var(--nido-surface)] border border-[var(--nido-border)] text-[var(--nido-text)] font-semibold"
+                  >
+                    Ver cómo añadir Nido a la pantalla de inicio
+                  </button>
+                </>
+              ) : (
+                <p>
+                  Este navegador no admite notificaciones del sistema. Seguirás viendo los avisos importantes dentro de la app.
+                </p>
+              )}
+            </div>
+          )}
+
+          {notifPermission === 'granted' && (
+            <div className="space-y-1 pt-1 border-t border-[var(--nido-border)]/70 text-xs">
+              <div className="flex items-center justify-between min-h-[44px] gap-3">
+                <div>
+                  <p className="font-medium text-sm">Tomas</p>
+                  <p className="text-[var(--nido-text-muted)]">Aviso si pasa mucho tiempo sin toma</p>
+                </div>
+                <ToggleSwitch
+                  checked={prefs.feedingReminderEnabled ?? true}
+                  label="Avisos de tomas"
+                  onChange={() =>
+                    updateNotificationPrefs({
+                      ...prefs,
+                      feedingReminderEnabled: !(prefs.feedingReminderEnabled ?? true),
+                    })
+                  }
+                />
+              </div>
+
+              {(prefs.feedingReminderEnabled ?? true) && (
+                <div className="ml-2 pl-3 border-l-2 border-[var(--nido-border)] space-y-2 py-1">
+                  <div className="flex items-center justify-between gap-2 min-h-[40px]">
+                    <span className="text-[var(--nido-text-muted)]">Recordar toma tras</span>
+                    <select
+                      value={prefs.feedingIntervalHours}
+                      onChange={(e) =>
+                        updateNotificationPrefs({
+                          ...prefs,
+                          feedingIntervalHours: Number(e.target.value),
+                        })
+                      }
+                      className="min-h-[40px] rounded-xl bg-[var(--nido-bg)] border border-[var(--nido-border)] px-2.5 font-semibold"
+                    >
+                      <option value={2}>2 horas</option>
+                      <option value={2.5}>2,5 horas</option>
+                      <option value={3}>3 horas</option>
+                      <option value={3.5}>3,5 horas</option>
+                      <option value={4}>4 horas</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center justify-between min-h-[44px] gap-3">
+                    <span className="text-[var(--nido-text-muted)]">
+                      Silenciar de noche (23:00–07:00)
+                    </span>
+                    <ToggleSwitch
+                      checked={prefs.quietHoursEnabled}
+                      label="Silenciar aviso de toma de noche"
+                      onChange={() =>
+                        updateNotificationPrefs({
+                          ...prefs,
+                          quietHoursEnabled: !prefs.quietHoursEnabled,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between min-h-[44px] gap-3">
+                <div>
+                  <p className="font-medium text-sm">Medicación</p>
+                  <p className="text-[var(--nido-text-muted)]">Dosis y suplementos programados</p>
+                </div>
+                <ToggleSwitch
+                  checked={prefs.medsReminder}
+                  label="Avisos de medicación"
+                  onChange={() =>
+                    updateNotificationPrefs({
+                      ...prefs,
+                      medsReminder: !prefs.medsReminder,
+                    })
+                  }
+                />
+              </div>
+
+              <div className="flex items-center justify-between min-h-[44px] gap-3">
+                <div>
+                  <p className="font-medium text-sm">Citas</p>
+                  <p className="text-[var(--nido-text-muted)]">Recordatorio el día anterior y el mismo día</p>
+                </div>
+                <ToggleSwitch
+                  checked={prefs.appointmentsReminder}
+                  label="Avisos de citas"
+                  onChange={() =>
+                    updateNotificationPrefs({
+                      ...prefs,
+                      appointmentsReminder: !prefs.appointmentsReminder,
+                    })
+                  }
+                />
+              </div>
+
+              <div className="flex items-center justify-between min-h-[44px] gap-3">
+                <div>
+                  <p className="font-medium text-sm">Check-in de Mamá</p>
+                  <p className="text-[var(--nido-text-muted)]">Recordatorio diario de bienestar posparto</p>
+                </div>
+                <ToggleSwitch
+                  checked={prefs.mamaCheckinReminder}
+                  label="Avisos de check-in de Mamá"
+                  onChange={() =>
+                    updateNotificationPrefs({
+                      ...prefs,
+                      mamaCheckinReminder: !prefs.mamaCheckinReminder,
+                    })
+                  }
+                />
+              </div>
+
+              <div className="flex items-center justify-between min-h-[44px] gap-3">
+                <div>
+                  <p className="font-medium text-sm">Pañales a media tarde</p>
+                  <p className="text-[var(--nido-text-muted)]">Si hay pocos pañales mojados registrados</p>
+                </div>
+                <ToggleSwitch
+                  checked={prefs.diaperAfternoonAlert}
+                  label="Aviso pañales a media tarde"
+                  onChange={() =>
+                    updateNotificationPrefs({
+                      ...prefs,
+                      diaperAfternoonAlert: !prefs.diaperAfternoonAlert,
+                    })
+                  }
+                />
+              </div>
+
+              <div className="flex items-center justify-between min-h-[44px] gap-3">
+                <div>
+                  <p className="font-medium text-sm">Ventana de sueño (en la app)</p>
+                  <p className="text-[var(--nido-text-muted)]">Aviso suave ~10 min antes del final</p>
+                </div>
+                <ToggleSwitch
+                  checked={prefs.sleepWindowAlert ?? true}
+                  label="Aviso de ventana de sueño en la app"
+                  onChange={() =>
+                    updateNotificationPrefs({
+                      ...prefs,
+                      sleepWindowAlert: !(prefs.sleepWindowAlert ?? true),
+                    })
+                  }
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Night Mode */}
